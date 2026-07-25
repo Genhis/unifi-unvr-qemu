@@ -1,14 +1,62 @@
-# UniFi UNVR with UniFi Protect for ARM64
+# unifi-unvr-emu
 
-> **This is a fork of [`snowsnoot/unifi-unvr-arm64`](https://github.com/snowsnoot/unifi-unvr-arm64)**,
-> which is itself a fork of [`markdegrootnl/unifi-protect-arm64`](https://github.com/markdegrootnl/unifi-protect-arm64)
-> (archived March 2026). Upstream no longer builds against current firmware or a
-> current Debian host. This fork fixes that. See [`BREAK-LOG.md`](BREAK-LOG.md)
-> for every failure and its cause.
->
-> **It ships no Ubiquiti software.** You download the firmware yourself;
-> `.gitignore` blocks `firmware/`, `*.deb` and `*.bin` so none of it can be
+**Runs real UniFi Protect in a Docker container on non-Ubiquiti arm64 hardware —
+a Raspberry Pi, for instance — so UniFi cameras can be adopted, streamed and
+steered without a Cloud Key, UDM or UNVR.**
+
+UniFi Protect officially runs only on Ubiquiti console hardware, and Ubiquiti's
+self-hosted product excludes it. Without a console, a UniFi camera has no
+standalone mode, no ONVIF, doesn't serve RTSP, and its gimbal can't be driven —
+because pan/tilt/zoom is controller-mediated. This container is a console.
+
+It works: a UVC G5 PTZ adopts, streams three channels, and **PTZ works from the
+Protect UI**. Full state of play in [Status](#status--it-boots-it-runs-and-it-mostly-works)
+below.
+
+> **It ships no Ubiquiti software.** You download the firmware yourself from
+> Ubiquiti's public download service and the build extracts the packages locally.
+> `.gitignore` blocks `firmware/`, `*.deb` and `*.bin` so none of it can ever be
 > committed.
+
+## Quick start
+
+```bash
+git clone https://github.com/rjmotion/unifi-unvr-emu && cd unifi-unvr-emu
+scripts/fwextract.sh <UNVR_firmware_url>     # from ui.com/download/releases/firmware
+docker build -t unifi-unvr-emu .
+# then the docker run / compose example further down
+```
+
+Requires **arm64** (the packages are UNVR aarch64 builds) and around 5 GB free for
+the build. Read [Status](#status--it-boots-it-runs-and-it-mostly-works) and
+[`BREAK-LOG.md`](BREAK-LOG.md) first — several gotchas will cost you an evening
+otherwise, starting with the fact that **the setup wizard hides the username and
+it is `root`**.
+
+## What this is a fork of, and why
+
+A fork of [`snowsnoot/unifi-unvr-arm64`](https://github.com/snowsnoot/unifi-unvr-arm64),
+itself a fork of [`markdegrootnl/unifi-protect-arm64`](https://github.com/markdegrootnl/unifi-protect-arm64)
+(archived March 2026). **Upstream no longer builds** against current firmware or a
+current Debian host; this fork fixes that and adds storage reporting.
+
+Every failure and its cause is recorded in [`BREAK-LOG.md`](BREAK-LOG.md) — five
+build-stopping bugs, the Docker-storage trap, the cgroup-v2 correction, and the
+storage-detection chain. That log is the point of this repo as much as the
+Dockerfile is: nobody else keeps one, and most of these fail with an error
+pointing somewhere other than the cause.
+
+**Licensing:** see [`NOTICE`](NOTICE). Upstream carries no licence, so this fork
+asserts none over their work; contributions original to this fork are MIT.
+
+## Related
+
+| Repo | What it is |
+|---|---|
+| [`unifi-guides`](https://github.com/rjmotion/unifi-guides) | The camera↔controller protocol, reverse-engineered. Much of it measured using this container |
+| [`unifi-library`](https://github.com/rjmotion/unifi-library) | Fetches every related project for offline reading |
+
+---
 
 ## Status — it boots, it runs, and it mostly works
 
