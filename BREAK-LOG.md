@@ -113,13 +113,26 @@ command then fails on a non-existent cluster and kills the build.
 
 ### 5a. `fwextract.sh` deletes `ustd` — which breaks storage entirely
 
-**This is an open, undiagnosed problem in the wider community.**
+**Prior art: this is already solved elsewhere, by a different route.**
 [dciancu/unifi-protect-unvr-docker-arm64#23](https://github.com/dciancu/unifi-protect-unvr-docker-arm64/issues/23)
-identifies that "since UniFi OS 4.1.11 (and up) storage management has been moved
-completely to gRPC `ustate` (`ustate-exporter` package)" and states *"I have yet
-to understand and find a way for storage to be correctly detected again"*,
-soliciting `ustate dump` output from real UNVR owners. **The cause is upstream's
-own cleanup line.**
+identified that "since UniFi OS 4.1.11 (and up) storage management has been moved
+completely to gRPC `ustate` (`ustate-exporter` package)". That issue and its
+follow-up [#26](https://github.com/dciancu/unifi-protect-unvr-docker-arm64/issues/26)
+are **closed and fixed** — dciancu bypasses `ustate` entirely by `sed`-ing
+unifi-core's bundle to swap the real gRPC client for a mock:
+
+```
+import {StorageAPIClient} from '@ubnt/unifi-protobufs/.../api_grpc_pb.js'
+  ->  import {StorageAPIClient} from './mockStorageAPIClient.js'
+```
+
+The mock shells out to `df -B1 /srv` and synthesises space figures. **If you just
+want working storage in a container, use that approach** — it is proven and it
+produces a populated Storage Manager.
+
+What follows is a *different* route to the same problem — restoring the real
+daemon rather than mocking its client. It is more faithful, currently less
+complete, and it identifies the underlying cause in upstream's own cleanup line.
 
 Upstream's `fwextract.sh` ends with:
 

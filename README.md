@@ -38,9 +38,11 @@ Built from **UNVR firmware v5.1.19** → `unifi-protect 7.1.77` +
   code-14 retry loop — but `ustate` then reports four **empty bays**, because
   slot mapping comes from enclosure hardware a container doesn't have. Recording
   gating therefore still sees no primary space. Full detail, including the
-  `ustate dump states` output, in [`BREAK-LOG.md`](BREAK-LOG.md) §5a — this is an
-  [open upstream issue](https://github.com/dciancu/unifi-protect-unvr-docker-arm64/issues/23)
-  that nobody had traced to a cause.
+  `ustate dump states` output, in [`BREAK-LOG.md`](BREAK-LOG.md) §5a. **If you
+  just want working storage, use
+  [dciancu's fix](https://github.com/dciancu/unifi-protect-unvr-docker-arm64)** —
+  it mocks unifi-core's gRPC storage client and is proven. Ours restores the real
+  daemon instead, which is more faithful but does not yet yield a primary space.
 
 **Gotchas that cost real time:**
 
