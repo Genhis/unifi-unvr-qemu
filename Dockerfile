@@ -62,6 +62,27 @@ RUN systemctl disable bootup-top-invoke.service \
  && systemctl disable bootup-bottom-invoke.service \
  && systemctl mask bootup-bottom-invoke.service
 
+# flock: report /srv as a SPACE_TYPE_DATA space so Protect stops treating storage
+# as unconfigured. Since UniFi OS 4.1.11 storage comes from the gRPC ustate
+# service backed by ustd; in a container ustd finds four EMPTY BAYS because slot
+# mapping needs enclosure hardware (i2c ui-ese / ui-hdd-pwrctl) no container has.
+# Swap unifi-core's StorageAPIClient for one that reports the truth about /srv
+# (static_files/usr/share/unifi-core/app/mockStorageAPIClient.js, copied below).
+#
+# Approach credited to dciancu/unifi-protect-unvr-docker-arm64, which solved this
+# first; the implementation is our own, as their repo carries no licence.
+#
+# NOTE recording was never actually blocked by this: UFP_RECORDING_DISABLED was
+# empty and footage was written to /srv throughout. This fixes the reporting.
+#
+# The trailing grep makes the build FAIL LOUDLY if the bundle changes and the
+# import string no longer matches, rather than silently shipping an unpatched image.
+RUN set -eux; \
+    cd /usr/share/unifi-core/app; \
+    grep -qF "storage/v2/api_grpc_pb.js" service.js; \
+    sed -i "s|import {StorageAPIClient}from'@ubnt/unifi-protobufs/unifi/firmware/storage/v2/api_grpc_pb.js';|import {StorageAPIClient}from'./mockStorageAPIClient.js';|" service.js; \
+    grep -qF "from'./mockStorageAPIClient.js'" service.js
+
 COPY static_files/etc /etc/
 COPY static_files/usr /usr/
 COPY static_files/sbin /sbin/
