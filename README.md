@@ -1,6 +1,59 @@
 # UniFi UNVR with UniFi Protect for ARM64
 
-This image is tested running on a Raspberry Pi 4 8GB model. To run it, use the `docker-compose.yml` below or alternatively run with the `docker run` example below. Persistent storage is under `/storage` and can be any POSIX mountpoint, for example NFS.
+> **This is a fork of [`snowsnoot/unifi-unvr-arm64`](https://github.com/snowsnoot/unifi-unvr-arm64)**,
+> which is itself a fork of [`markdegrootnl/unifi-protect-arm64`](https://github.com/markdegrootnl/unifi-protect-arm64)
+> (archived March 2026). Upstream no longer builds against current firmware or a
+> current Debian host. This fork fixes that. See [`BREAK-LOG.md`](BREAK-LOG.md)
+> for every failure and its cause.
+>
+> **It ships no Ubiquiti software.** You download the firmware yourself;
+> `.gitignore` blocks `firmware/`, `*.deb` and `*.bin` so none of it can be
+> committed.
+
+## Status — it boots, it runs, and it mostly works
+
+Verified 2026-07-25 on a **Raspberry Pi Compute Module 4** (aarch64, 8 GB),
+Debian 13 host, Docker 29.6.2, **cgroup v2**, storage on a USB SSD.
+Built from **UNVR firmware v5.1.19** → `unifi-protect 7.1.77` +
+`unifi-core 5.1.117` + `uos 5.1.4` + `node24 24.8.0` + `postgresql-14`.
+
+**Working:**
+
+| | |
+|---|---|
+| Build | ✅ clean, after the five fixes in `BREAK-LOG.md` |
+| Boot | ✅ systemd as PID 1. **No cgroup v1 needed** — omit upstream's `-v /sys/fs/cgroup:...:ro`; on a v2 host that bind mount *is* what causes `Failed to allocate manager object` |
+| Web UI | ✅ serves on :443, setup wizard completes |
+| Camera adoption | ✅ **UVC G5 PTZ adopts and reaches CONNECTED** |
+| Streaming | ✅ three channels push to :7550, snapshots return |
+| **PTZ** | ✅ **works well from the Protect UI** — pan/tilt/zoom all responsive |
+| Smart detection | ✅ `ai-feature-console` runs |
+
+**Partly working:**
+
+- **Storage shows as unconfigured.** Upstream deletes `ustd*.deb` and substitutes
+  a fake `ustorage` shell script; since UniFi OS 4.1.11 storage moved to gRPC
+  `ustate`, which needs the real daemon. Reinstalling `ustd` restores the chain
+  (`usdbd` → `/run/ustd.sock` → `ustate`) and stops Protect's permanent gRPC
+  code-14 retry loop — but `ustate` then reports four **empty bays**, because
+  slot mapping comes from enclosure hardware a container doesn't have. Recording
+  gating therefore still sees no primary space. Full detail, including the
+  `ustate dump states` output, in [`BREAK-LOG.md`](BREAK-LOG.md) §5a — this is an
+  [open upstream issue](https://github.com/dciancu/unifi-protect-unvr-docker-arm64/issues/23)
+  that nobody had traced to a cause.
+
+**Gotchas that cost real time:**
+
+- **The setup wizard hides the username — it is `root`.** With "samba compatible"
+  off you get a password-only *"Set Console password"* screen. There is no default
+  account to fall back on, and a wrong username returns **403**, which reads like a
+  lockout rather than a bad username.
+- **Don't pass `STORAGE_DISK`.** Nothing in the image reads it, upstream's own
+  compose file omits it, and on a single-disk host it points at the disk holding
+  everything.
+- The documented "100 GB or Protect won't start" is really **~52 GB** — that is
+  the `UFP_RECORDING_DISABLED` threshold in `unifi-protect.service`. 100 GB is
+  where *full-time* recording begins.
 
 **Note: This image does not support migration from UNVR 2.x.**
 
