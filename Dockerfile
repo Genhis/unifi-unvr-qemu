@@ -62,6 +62,31 @@ RUN systemctl disable bootup-top-invoke.service \
  && systemctl disable bootup-bottom-invoke.service \
  && systemctl mask bootup-bottom-invoke.service
 
+# flock: present /srv as a disk in bay 1 so Protect reports storage as operational.
+# Protect gates on DISK PRESENCE, not capacity: with no drive in a bay it shows
+# "Drive Not Found" on the Control Plane storage pane and "Please insert a
+# compatible storage disk" on every camera's settings tab. Since UniFi OS 4.1.11
+# that state comes from the gRPC ustate service backed by ustd, and in a container
+# ustd reports four EMPTY bays because slot mapping needs enclosure hardware
+# (i2c ui-ese / ui-hdd-pwrctl) that no container has. No block device fixes this -
+# not a loop device, not iSCSI - because the BAY is the gate, not the disk.
+#
+# flockStorageDisk.js decorates the real client, rewriting only diskState,
+# flashState and spaceState; everything else passes through untouched.
+# Approach credited to dciancu/unifi-protect-unvr-docker-arm64 (no licence there,
+# so this is an independent implementation).
+#
+# Recording was never blocked by any of this - footage was being written to /srv
+# throughout. This fixes reporting, and unblocks the camera settings UI.
+#
+# The trailing grep makes the build FAIL LOUDLY if the bundle changes and the
+# import string stops matching, rather than silently shipping an unpatched image.
+RUN set -eux; \
+    cd /usr/share/unifi-core/app; \
+    grep -qF "storage/v2/api_grpc_pb.js" service.js; \
+    sed -i "s|import {StorageAPIClient}from'@ubnt/unifi-protobufs/unifi/firmware/storage/v2/api_grpc_pb.js';|import {StorageAPIClient}from'./flockStorageDisk.js';|" service.js; \
+    grep -qF "from'./flockStorageDisk.js'" service.js
+
 COPY static_files/etc /etc/
 COPY static_files/usr /usr/
 COPY static_files/sbin /sbin/
