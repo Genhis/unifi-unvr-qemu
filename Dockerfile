@@ -17,7 +17,10 @@ RUN apt-get update \
             sysstat \
             debian-archive-keyring
 
-RUN curl -sL https://deb.nodesource.com/setup_16.x | bash -
+# flock: removed `curl deb.nodesource.com/setup_16.x | bash -`.
+# Node 16 is long EOL (the setup script now exits non-zero and fails the build),
+# and it is unnecessary regardless: the firmware ships node20 and node24 as debs,
+# and unifi-protect 7.1.77 / unifi-core 5.1.117 both require node24 >= 24.8.0.
 
 RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg >/dev/null \
  && echo "deb http://apt.postgresql.org/pub/repos/apt/ bullseye-pgdg main" > /etc/apt/sources.list.d/postgresql.list
@@ -50,7 +53,7 @@ RUN rm -f /var/tmp/*.deb \
            /lib/systemd/system/postgresql-cluster-14-protect-upgrade.service \
            /lib/systemd/system/postgresql-cluster\@14-main.service.d \
            /lib/systemd/system/postgresql-cluster\@14-protect.service.d \
- && pg_dropcluster --stop 9.6 main \
+ && (pg_lsclusters -h 2>/dev/null | awk '$1=="9.6"{print $2}' | xargs -r -n1 pg_dropcluster --stop 9.6) \
  && rm -rf /lib/modules-load.d/*
 
 RUN usermod -G unifi-streaming unifi-protect

@@ -1,1 +1,10 @@
-firmware
+# Ubiquiti proprietary software — NEVER commit these.
+# They are extracted from firmware you must download yourself. Both upstream
+# projects are explicit that they ship no Ubiquiti software, and so do we.
+firmware/
+*.deb
+*.bin
+
+# local build noise
+put-deb-files-here/
+put-version-file-here/
