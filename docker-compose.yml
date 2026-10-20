@@ -2,6 +2,12 @@ version: '3'
 services:
   unifi-protect:
     container_name: unifi-unvr
+    # The firmware payload is arm64-only and the image is built for it (see the
+    # FROM in the Dockerfile), so pin the runtime platform too. On an x86_64
+    # host this makes Docker run the container through qemu/binfmt instead of
+    # guessing amd64; binfmt must be registered on the host, e.g.
+    #   docker run --privileged --rm tonistiigi/binfmt --install arm64
+    platform: 'linux/arm64'
     privileged: true
     tmpfs:
       - '/run'
@@ -9,10 +15,24 @@ services:
       - '/tmp'
       - '/var/opt/unifi-protect/tmp'
     volumes:
-      - '/sys/fs/cgroup:/sys/fs/cgroup:ro'
-      - '/storage/srv:/srv'
-      - '/storage/data:/data'
-      - '/storage/persistent:/persistent'
+      # No /sys/fs/cgroup bind mount: on a cgroup v2 host (the default now)
+      # upstream's read-only mount is what kills PID 1 with "Failed to allocate
+      # manager object: Read-only file system". Docker handles cgroups itself.
+      # See BREAK-LOG.md section 8.
+      - './storage/srv:/srv'
+      - './storage/data:/data'
+      - './storage/persistent:/persistent'
     network_mode: 'host'
     restart: unless-stopped
-    image: 'snowsnoot/unifi-unvr:latest'
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # BuildKit's default provenance attestation turns the export into a
+      # manifest list. With this daemon's classic overlayfs image store that
+      # makes `docker run --platform linux/arm64` (and therefore the platform:
+      # key above) fail with "pull access denied", because the daemon cannot
+      # resolve a platform out of a local index and falls back to a registry
+      # pull. Dropping the attestations makes the image a plain arm64 image
+      # that resolves locally.
+      provenance: false
+      sbom: false

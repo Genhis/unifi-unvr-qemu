@@ -76,50 +76,158 @@ if [[ ! -d "${extracted}" ]]; then
 fi
 
 echo
-echo "==> identifying vendor packages"
-# Upstream filtered on maintainer "@ubnt.com|@ui.com" alone. That silently drops
-# real Protect dependencies, because Ubiquiti is inconsistent about the field:
-#   ai-feature-console            -> unifi-protect-ai
-#   ds, ms, msr, msp, mst, msf    -> "Ubiquiti"       (bare, no domain)
-#   unifi-rclone                  -> uos-fw-dev
-#   ubnt-opencv4-libs             -> admin@opencv.org (upstream's address)
-# Every one of those is a hard dependency of unifi-protect, and ai-feature-console
-# is pinned to an exact version published in NO apt repo -- so dropping it makes
-# the whole build unsatisfiable, with an error that points at apt rather than here.
-# Match the package name as well as the maintainer, and verify closure below.
-dpkg-query --admindir="${extracted}/var/lib/dpkg/" -W -f='${package} | ${Maintainer}\n' \
-  | grep -Ei '@ubnt\.com|@ui\.com|\| *Ubiquiti|unifi|uos-|ubnt' \
-  | cut -d '|' -f 1 | tr -d ' ' | sort -u > packages.txt
-echo "    $(wc -l < packages.txt) packages"
+echo "==> identifying Ubiquiti packages"
+# Everything that is not Ubiquiti is installed natively by apt from the trixie
+# repos, so repacking the firmware's copy would only override the distro build.
+# Two signals are needed because the Maintainer field is inconsistent:
+#   @ui.com / @ubnt.com / bare "Ubiquiti" -> ds, ms, msf, msp, msr, mst, ...
+#   unifi-protect-ai                      -> ai-feature-console
+#   uos-fw-dev                            -> unifi-rclone
+#   admin@opencv.org                      -> ubnt-opencv4-libs
+# hence the package-name test as well. Status is checked too: a virtual
+# dependency (dnsutils, provided by bind9-dnsutils) has an `un` stub that
+# dpkg-query -W matches, but dpkg-repack calls dpkg-query -s, which fails, and
+# `set -e` then aborts the whole repack loop.
+declare -A pkg_maint pkg_state
+while IFS=$'\t' read -r name maint state; do
+  pkg_maint["$name"]=$maint
+  pkg_state["$name"]=$state
+done < <(dpkg-query --admindir="${extracted}/var/lib/dpkg/" -W \
+           -f='${Package}\t${Maintainer}\t${db:Status-Status}\n')
 
-# Safety net: whatever the filter thinks, anything unifi-protect or unifi-core
-# hard-depends on that is installed here must be repacked too.
+is_ubiquiti() {
+  local pkg=$1 maint
+  [[ ${pkg_state[$pkg]:-} == installed ]] || return 1
+  maint=${pkg_maint[$pkg]:-}
+  [[ $maint =~ (ubnt\.com|ui\.com|Ubiquiti|unifi|uos-fw-dev|opencv\.org) ]] && return 0
+  [[ $pkg =~ ^(unifi|ubnt|uos|ai-feature) ]] && return 0
+  return 1
+}
+
+while read -r pkg; do
+  if is_ubiquiti "$pkg"; then echo "$pkg"; fi
+done < <(dpkg-query --admindir="${extracted}/var/lib/dpkg/" -W -f='${Package}\n' | sort -u) \
+  > packages.txt
+
+# Safety net: a hard dependency of unifi-protect or unifi-core that is
+# Ubiquiti-built must be repacked even if both signals missed it. Non-Ubiquiti
+# dependencies are the common case and are left to apt.
 for anchor in unifi-protect unifi-core; do
   dpkg-query --admindir="${extracted}/var/lib/dpkg/" -W -f='${Depends}\n' "${anchor}" 2>/dev/null \
     | tr ',' '\n' | sed 's/ *(.*//; s/|.*//; s/^ *//; s/ *$//' | grep -v '^$' | while read -r dep; do
-      grep -qx "$dep" packages.txt && continue
-      # only if it is actually installed in this image
-      dpkg-query --admindir="${extracted}/var/lib/dpkg/" -W "$dep" >/dev/null 2>&1 || continue
-      echo "    + closure: $dep"
-      echo "$dep" >> packages.txt
+      if grep -qx "$dep" packages.txt; then continue; fi
+      if is_ubiquiti "$dep"; then
+        echo "    + closure: $dep"
+        echo "$dep" >> packages.txt
+      elif [[ -n ${pkg_state[$dep]:-} ]]; then
+        echo "    - native: $dep"
+      fi
     done
 done
 sort -u -o packages.txt packages.txt
+echo "    $(wc -l < packages.txt) of ${#pkg_maint[@]} installed packages are Ubiquiti; the rest come from apt"
 
 echo
 echo "==> repacking"
+# dpkg-repack is not a trustworthy success signal against a pruned rootfs:
+#
+#   * dpkg-deb refuses to build a package that is missing one of its own
+#     conffiles ("conffile X does not appear in package"). dpkg-repack calls
+#     that "the package may be broken" and exits 0 anyway, so the package is
+#     silently skipped -- or worse, a control-only stub (debian-binary +
+#     control.tar.*, no data.tar) is left behind and only fails later, inside
+#     the docker build, ~15 minutes in.
+#   * files that are merely listed in *.list and absent from disk are dropped
+#     with a warning and no error at all.
+#
+# Both happen here because the firmware is pruned after installation: every
+# /usr/share/doc/*/changelog.gz is gone (0 of 408 survive), yet dpkg's records
+# still list some of those paths. So drop the stale Conffiles entries from the
+# status database, repack, restore it, then verify what came out.
+#
+# The edit has to target /var/lib/dpkg/status: dpkg-repack runs
+# `dpkg-query -s` and parses the Conffiles field from there. Rewriting
+# var/lib/dpkg/info/<pkg>.conffiles has no effect on it at all.
+failed=()
 while read -r pkg; do
   [[ -z "$pkg" ]] && continue
-  sudo dpkg-repack --root="${extracted}/" --arch=arm64 "${pkg}"
+
+  info="${extracted}/var/lib/dpkg/info/${pkg}.conffiles"
+  status="${extracted}/var/lib/dpkg/status"
+  stale=()
+  if [[ -f "$info" ]]; then
+    while read -r conffile; do
+      [[ -z "$conffile" ]] && continue
+      [[ -e "${extracted}${conffile}" ]] || stale+=("$conffile")
+    done < "$info"
+  fi
+  if (( ${#stale[@]} )); then
+    printf '    %s: %d stale conffile record(s) absent from the rootfs:\n' \
+      "$pkg" "${#stale[@]}"
+    printf '        %s\n' "${stale[@]}"
+    sudo cp -p "$status" "${status}.flock-orig"
+    # exact string match on the path, not a regex -- these contain @ . and -
+    printf '%s\n' "${stale[@]}" \
+      | sudo awk -v target="$pkg" '
+          NR == FNR            { skip[$0] = 1; next }
+          /^Package: /         { pkg = $2; inconf = 0 }
+          /^Conffiles:/        { inconf = 1 }
+          /^$/                 { inconf = 0 }
+          inconf && pkg == target && ($1 in skip) { next }
+          { print }
+        ' - "$status" \
+      | sudo tee "${status}.flock-new" >/dev/null
+    sudo mv -f "${status}.flock-new" "$status"
+  fi
+
+  if ! sudo dpkg-repack --root="${extracted}/" --arch=arm64 "${pkg}"; then
+    echo "ERROR: dpkg-repack failed for ${pkg}" >&2
+    failed+=("$pkg")
+  fi
+
+  if [[ -f "${status}.flock-orig" ]]; then
+    sudo mv -f "${status}.flock-orig" "$status"
+  fi
+
+  deb=$(ls -1 -- "${pkg}"_*_arm64.deb 2>/dev/null | head -n1 || true)
+  if [[ -z "$deb" ]]; then
+    echo "ERROR: dpkg-repack produced no .deb for ${pkg}" >&2
+    failed+=("$pkg")
+  elif ! ar t "$deb" | grep -q '^data\.tar'; then
+    echo "ERROR: ${deb} has no data.tar member (truncated archive)" >&2
+    failed+=("$pkg")
+  fi
 done < packages.txt
+
+if (( ${#failed[@]} )); then
+  echo >&2
+  echo "ERROR: ${#failed[@]} package(s) did not repack cleanly:" >&2
+  printf '       %s\n' "${failed[@]}" >&2
+  echo "       ${firmware_dir} would be incomplete -- not moving anything." >&2
+  exit 1
+fi
 
 sudo cp -p "${extracted}/usr/lib/version" ./version
 sudo chown "$(id -u):$(id -g)" ./version ./*.deb
 
 # Packages the container does not need. Tolerate absent globs: with `set -e`,
 # upstream's bare `rm` aborted the whole run when a pattern matched nothing.
+#
+# systemd-networkd-fallbacker and ubnt-sfp-handler are dropped for a second
+# reason as well: their .list names the same file twice, once as /lib/x and
+# once as /usr/lib/x (usrmerge). dpkg-repack copies each entry verbatim, so the
+# deb carries the unit twice, and dpkg then aborts the install of the whole
+# batch with "unable to install new version of /usr/lib/systemd/system/<unit>:
+# No such file or directory". Only these two of the 56 packages duplicate an
+# actual file -- duplicating the ./lib/ and ./usr/lib/ *directories* is
+# harmless and very common -- so dropping them is cheaper than de-duplicating.
+# Neither is needed: nothing Depends/Recommends/Suggests them, nothing but
+# their own units references their binaries, and on the appliance both are
+# masked (*.wants/* -> /dev/null). The fallbacker additionally Requires=
+# systemd-networkd.service, which this image does not install at all.
 for pattern in 'ble-http-transport*.deb' 'kmod*.deb' 'linux-image*.deb' \
-               'ubnt-rpsd*.deb' 'ustd*.deb'; do
+               'ubnt-rpsd*.deb' 'ustd*.deb' \
+               'systemd-networkd-fallbacker*.deb' 'ubnt-sfp-handler*.deb'; do
   # shellcheck disable=SC2086
   rm -f $pattern
 done

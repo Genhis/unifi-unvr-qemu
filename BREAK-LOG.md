@@ -341,6 +341,383 @@ Protect starts and runs below it, with recording degraded or disabled.
 
 ---
 
+## Firmware v6.0.11 bring-up — build and packaging
+
+**Scope:** the v6.0.11 bring-up — the firmware payload, the repack pipeline and
+the image build — which supersedes the v5.1.19 / Debian 11 baseline described in
+the sections above. Written 2026-10-20.
+
+Files involved: `Dockerfile`, `docker-compose.yml`, `.gitignore`, `.dockerignore`,
+`scripts/fwextract.sh`, `NOTES.md`, `static_files/etc/apt/preferences.d/99nginx`,
+and `static_files/lib/systemd/system/fix-protect-perms.service` (mode 755 → 644,
+so systemd stops warning about an executable unit).
+
+**State this section describes:**
+
+| Component | Value |
+|---|---|
+| Firmware image | `UNVR4.al324.v6.0.11.dd9ab55.260930.0750` (`firmware.bin`, 801 MB on disk) |
+| Protect | `unifi-protect 7.2.105` |
+| Core | `unifi-core 6.0.123` |
+| OS | Debian 13 `trixie-slim`, arm64 payload only |
+| PostgreSQL | `postgresql-14 14.24` + `14-pgvector` from pgdg (installed natively, not repacked) |
+| Node | `node24 24.15.0`, taken from the firmware payload |
+| Repack | 61 packages selected, 54 shipped, 336 installed in the final image |
+| Firmware inventory | 429 packages installed on the real UNVR (see `cache/fwextract/all-installed-packages.txt`) |
+
+Build time on the reference x86_64 host with QEMU/binfmt (`FROM --platform=linux/arm64`):
+**~14 min** for the deb-install layer, **~2.5 min** for image export. Every other
+layer is seconds. That cost is what makes the two silent-failure entries below
+expensive.
+
+### 14. A repacked `.deb` can be a control-only stub, and the build blames itself
+
+**Cost: one wasted 15-minute build cycle per occurrence.**
+
+`firmware/ulp-go_1.14.7+19_arm64.deb` was 2,208 bytes and contained:
+
+```
+debian-binary
+control.tar.xz      ← no data.tar.xz
+```
+
+**How it presents:** deep inside the `firmware` stage, after `apt-get update`
+and a partial unpack:
+
+```
+E: This is not a valid DEB archive, missing 'data.tar' member
+E: Could not read meta data from /var/tmp/firmware/ulp-go_1.14.7+19_arm64.deb
+E: Sub-process /usr/bin/dpkg returned an error code (1)
+```
+
+Nothing points at the *file*. The natural first guess — the `*` glob, the bind
+mount, `--force-confnew`, a buildkit bug — is wrong.
+
+**Cause:** `dpkg-repack` writes the control archive, then builds `data.tar`. If
+the run is interrupted between the two (disk pressure, an OOM kill, `set -e` in
+an enclosing loop) the half-written `.deb` survives and is a structurally valid
+`ar` archive. `firmware/` is gitignored, so nothing notices: the file simply
+sits in the build context, timestamped later than its neighbours.
+
+**Fix:** re-run the repack, and validate every produced archive. A package
+without a `data.tar` member is never valid:
+
+```sh
+ar t firmware/<pkg>.deb | grep -q '^data\.tar' || echo "BAD: <pkg>"
+```
+
+`dpkg-deb --contents <deb>` also rejects them (exit 2) if `ar` is unavailable.
+Both checks are now in `fwextract.sh`.
+
+### 15. `fwextract.sh` reports success after a failed repack — and silently loses whole packages
+
+**Cost: one entire package (469 files) missing from every image built so far,
+invisible for two firmware generations.**
+
+The loop is `sudo dpkg-repack … ; done < packages.txt` under `set -e`, which
+looks safe. It is not: when `dpkg-deb --build` fails, `dpkg-repack` prints
+`problems found processing <pkg>, the package may be broken` **and exits 0**.
+`set -e` never fires, no `.deb` is produced, and `mv ./*.deb …` moves whatever
+happens to exist.
+
+**What it lost:** `unvr-al324-base-files` (469 files: systemd drop-ins,
+`/etc/sysctl.d`, `/etc/default` overrides, `/usr/sbin` helpers, udev rules,
+initramfs hooks). It was present in `packages.txt`, so the script *intended* to
+repack it. 409 of its 469 paths were absent from every image.
+
+**How it presents:** not at all, from the build. It took a full inventory diff
+(firmware `dpkg-query` output vs the image's) to see it:
+
+| Side | Packages |
+|---|---|
+| firmware image | 429 |
+| built image (before this fix) | 340 |
+| built image (after) | 336 |
+
+**Fix:** validate each output and fail the run before moving anything, so a
+partial `firmware/` can never masquerade as a good one:
+
+```sh
+deb=$(ls -1 -- "${pkg}"_*_arm64.deb 2>/dev/null | head -n1 || true)
+if [[ -z "$deb" ]]; then                                    failed+=("$pkg")
+elif ! ar t "$deb" | grep -q '^data\.tar'; then             failed+=("$pkg")
+fi
+…
+(( ${#failed[@]} )) && { printf '       %s\n' "${failed[@]}" >&2; exit 1; }
+```
+
+The guard proved itself immediately: on the next run it aborted with
+`ERROR: 1 package(s) did not repack cleanly: unvr-al324-base-files` and left the
+previously good 55 debs in place instead of half-overwriting them.
+
+### 16. Stale conffile records live in `/var/lib/dpkg/status`, not in `info/*.conffiles`
+
+**Cost: two failed attempts, each caught only by running the repack.**
+
+With the guard from entry 15 in place, `unvr-al324-base-files` still failed:
+
+```
+dpkg-deb: error: conffile '/etc/logrotate.d/syslog-ng-base-files' does not appear in package
+dpkg-repack: error: dpkg-deb --build … subprocess returned exit status 2
+```
+
+The package lists 38 conffiles; one of them does not exist on disk. Obvious fix:
+filter the missing path out of `var/lib/dpkg/info/unvr-al324-base-files.conffiles`.
+That changed nothing, because **`dpkg-repack` runs `dpkg-query -s` and parses the
+`Conffiles:` field from the status database**. The `info/*.conffiles` file is
+not consulted at all.
+
+**Why the record is stale:** the firmware rootfs is pruned after installation.
+Evidence: `/usr/share/doc` holds **408** package directories, and **zero** of
+them contain a `changelog*` file (all still carry `copyright`). Debian packages
+routinely list those changelogs, so dpkg's records inevitably point at files the
+image build deleted. `unvr-al324-base-files` just happens to be the one package
+where a *conffile* was pruned — its `/etc/logrotate.d/syslog-ng-base-files`.
+
+**Fix:** edit the status database (backup → strip the missing paths from that
+package's stanza → repack → restore), matching on exact strings, since the paths
+contain `@ . -`:
+
+```sh
+sudo awk -v target="$pkg" '
+  NR == FNR            { skip[$0] = 1; next }
+  /^Package: /         { pkg = $2; inconf = 0 }
+  /^Conffiles:/        { inconf = 1 }
+  /^$/                 { inconf = 0 }
+  inconf && pkg == target && ($1 in skip) { next }
+  { print }
+' - "$status"
+```
+
+Result: a 56 KB deb, 467 files, 37 conffiles — the two pruned paths correctly
+absent, matching what the appliance actually ships.
+
+### 17. usrmerge: the same *file* twice in one deb aborts the entire batch install
+
+**Cost: a second 15-minute build, then a package audit to decide what to drop.**
+
+Two packages failed with, of all things, `ENOENT` on a file whose directory
+exists:
+
+```
+dpkg: error processing archive …/systemd-networkd-fallbacker_0.5.1_arm64.deb (--unpack):
+ unable to install new version of '/usr/lib/systemd/system/systemd-networkd-fallbacker@.service': No such file or directory
+dpkg: error processing archive …/ubnt-sfp-handler_1.0-10+g633447e873a0_arm64.deb (--unpack):
+ unable to install new version of '/usr/lib/systemd/system/sfpd.service': No such file or directory
+```
+
+**Cause:** on this rootfs, `/lib`, `/bin` and `/sbin` are symlinks into `/usr`,
+and the `.list` of these packages names the unit **twice** — `/lib/systemd/system/sfpd.service`
+*and* `/usr/lib/systemd/system/sfpd.service`. `dpkg-repack` copies `.list`
+entries verbatim, so the resulting deb carries both, and dpkg aborts the whole
+batch (not just the one package).
+
+Not all duplicates are fatal, which is what made the first diagnosis wrong:
+
+| Duplicate kind | Packages | Effect |
+|---|---|---|
+| `./lib/` + `./usr/lib/` **directories** | 17 of 56 | harmless |
+| the same **file** under both trees | 2 of 56 | kills the install |
+
+**Are they needed?** No, on four independent grounds:
+
+- nothing `Depends`/`Recommends`/`Suggests` either package (only their own
+  stanzas mention them),
+- nothing references `sfpd`, `sfpd-cli` or `systemd-networkd-fallbacker` except
+  their own units,
+- on the appliance **both are masked** — `*.wants/* -> /dev/null`,
+- `systemd-networkd-fallbacker@.service` has `Requires=systemd-networkd.service`,
+  and `systemd-networkd` is **not installed** in this image at all.
+
+**Fix:** drop both in `fwextract.sh` next to the existing exclusions. Their
+private libraries leave with them (`libi2c0`, `libevent-2.1-7t64`, `libnl-3-200`,
+`libnl-route-3-200`); `dpkg --audit` stays clean.
+
+Worth knowing for a future firmware bump: `ubnt-sfp-handler`'s postinst had
+**enabled** `sfpd.service` in our image (unlike the appliance, which masks it),
+so it was restart-looping against hardware that isn't there. Dropping it removes
+that churn.
+
+If another package ever duplicates a file this way, the correct fix is
+de-duplicating the `.list` by realpath, not dropping the package.
+
+### 18. `openssh-server` was never installed, so the `sshd_config` sed had nothing to edit
+
+**Cost: one build cycle, and a masked bug that had never been reached.**
+
+```
+sed: can't read /etc/ssh/sshd_config: No such file or directory
+```
+
+This appeared the first time the `patched` stage was ever *reached* — the
+corrupt `ulp-go` deb (entry 14) had been failing the stage before it. `/etc/ssh`
+contained only `ssh_config.d`, from `openssh-client`.
+
+**How we know it was an omission:** the line being sed'd is
+
+```sh
+sed -i "s|#PermitRootLogin prohibit-password|PermitRootLogin yes|g" /etc/ssh/sshd_config
+```
+
+`#PermitRootLogin prohibit-password` is **Debian's stock** `sshd_config` text; the
+real UNVR config has it uncommented as `yes`. So the intent was always to have
+Debian's `openssh-server` installed.
+
+**Fix:** add `openssh-server` to the base apt list.
+
+**Side effect to be aware of:** its postinst generates host keys at install time,
+so `/etc/ssh/ssh_host_*_key` are baked into the image and shared by every
+deployment. That needs a first-boot `ssh-keygen -A` unit if it ever matters.
+
+### 19. `COPY static_files/ /` cannot work under BuildKit
+
+**Cost: one build cycle; a classic-builder-vs-BuildKit difference.**
+
+```
+ERROR: cannot copy to non-directory: /var/lib/docker/buildkit/containerd-overlayfs/cachemounts/buildkit…/lib
+```
+
+`static_files/` mirrors the container root — including `lib/systemd/system/…`
+and `sbin/ubnt-tools`. On this base `/lib` and `/sbin` are **symlinks** to
+`usr/lib` and `usr/sbin`, and BuildKit refuses to descend into a symlinked
+directory. The legacy builder followed symlinks, which is why the pre-BuildKit
+builds worked.
+
+**Fix:** map the trees behind a symlink to their real paths, and keep the rest:
+
+```dockerfile
+COPY static_files/usr /usr
+COPY static_files/lib /usr/lib
+COPY static_files/sbin /usr/sbin
+COPY static_files/etc /etc
+```
+
+Consequence to remember: **a new top-level directory under `static_files/` must
+be added to that list**, or it is silently not copied.
+
+### 20. Buildx attestations make `--platform` fail on the classic image store
+
+**Cost: one diagnosis detour; it breaks `docker compose up` outright.**
+
+With the daemon on the classic `overlayfs` store, an image built by default
+settings behaves like this:
+
+| Command | Result |
+|---|---|
+| `docker run unifi-unvr-emu:latest uname -m` | `aarch64` (works) |
+| `docker run --platform linux/arm64 unifi-unvr-emu:latest …` | `Unable to find image locally … pull access denied` |
+| `docker create --platform linux/arm64 …` | same |
+
+Buildx attaches a **provenance attestation** by default, so the export is a
+manifest *list*. The classic store cannot resolve a platform out of a local
+index, treats `--platform` as a registry request, and tries to pull a name that
+only exists locally.
+
+**Fix:** drop the attestations so the image is a plain single-manifest arm64
+image. In `docker-compose.yml`:
+
+```yaml
+    build:
+      provenance: false
+      sbom: false
+```
+
+or, for a manual build, `docker build --provenance=false …`. **A plain
+`docker build` recreates the index and `platform:`/`--platform` starts failing
+again.** (Switching the daemon to the containerd image store also fixes it, and
+is the better long-term answer.)
+
+### 21. The firmware layer's cache key ignores the contents of `firmware/`
+
+**Cost: a rebuild that silently keeps the old packages.**
+
+```dockerfile
+RUN --mount=type=bind,source=firmware,target=/var/tmp/firmware,ro \
+    apt-get update && apt-get -y install … /var/tmp/firmware/*.deb …
+```
+
+BuildKit does **not** hash bind-mount sources into the cache key (it warns about
+this). Replacing every `.deb` in `firmware/` and rebuilding therefore reports
+`CACHED` for this layer and installs the *previous* payload — no error, no hint.
+
+**Fix:** force that layer explicitly after regenerating `firmware/`:
+
+```sh
+docker build --no-cache-filter firmware -t unifi-unvr-emu:latest .
+```
+
+The only other thing that invalidates it is `COPY firmware/version` changing
+(it sits directly above), i.e. a firmware bump. Treat "`firmware/` changed but
+version didn't" as a case that needs `--no-cache-filter`.
+
+---
+
+### Packaging inventory — what is deliberately absent
+
+The image is a strict subset of the firmware: it contains **no package the
+appliance doesn't have**. The reverse diff is empty. Everything missing is either
+excluded on purpose or irrelevant to a container.
+
+| Package | Why it is not in the image |
+|---|---|
+| `ustd` | needs enclosure hardware (`i2c ui-ese`/`ui-hdd-pwrctl`); reports 4 empty bays. Replaced by the `flockStorageDisk.js` decorator — see entry 5a |
+| `ubnt-rpsd` | Rapid Provisioning, no purpose off-hardware |
+| `kmod` / `kmod-debbox-modules` | kernel module tooling; container shares the host kernel |
+| `linux-image-4.19.152-alpine-unvr` | the appliance's kernel |
+| `ble-http-transport` | Bluetooth transport (no radio) |
+| `systemd-networkd-fallbacker` | entry 17 |
+| `ubnt-sfp-handler` | entry 17 |
+| `postgresql-16`, `postgresql-client-16` | present in firmware, but nothing in the image references PG16 — no `/etc/postgresql/16`, no `cluster@16` units; every cluster is `14-{main,protect,apps}` |
+| `python3-requests`/`certifi`/`chardet`/`idna`/`urllib3`, `python3-systemd`, `syslog-ng-core`, `cron`, `cifs-utils`, `iptables`, `mdadm`, `sg3-utils`, `hdparm`, `vim-*`, `htop`, `wget`, `gnupg`, … | Debian comfort packages from the appliance's installed set; no `Depends` requires them and nothing in `/etc` or the unit files references them |
+
+`dpkg --audit` is clean and nothing is left unconfigured, which is the evidence
+that none of the above are hard dependencies.
+
+One inert leftover worth knowing about: `/etc/postgresql-conf.d/010-async.conf`
+(`synchronous_commit = off`, `wal_writer_delay = 10000ms`) is now installed with
+`unvr-al324-base-files`, but no config in the image `include`s that directory,
+so it has no effect. If it is ever wired in, it is a large
+durability/throughput trade.
+
+### Rebuilding from scratch
+
+```sh
+# 1. repack the firmware payload (needs firmware.bin; reuse the cached copy)
+FLOCK_KEEP_SCRATCH=1 FLOCK_CACHE=./cache \
+  ./scripts/fwextract.sh https://fw-download.ubnt.com/data/unifi-nvr/103b-UNVR-6.0.11-4a40c99d-9c96-4b76-9962-331648d35fdb.bin
+
+# 2. build (compose turns attestations off; a bare build needs --provenance=false)
+docker compose build
+
+# 3. after regenerating firmware/, force the deb layer
+docker build --no-cache-filter firmware -t unifi-unvr-emu:latest .
+```
+
+`firmware/` is gitignored, and `.dockerignore` deliberately keeps it in the
+build context (the `RUN --mount` sources from there).
+
+### Verifying a build
+
+```sh
+# every archive is complete
+for d in firmware/*.deb; do ar t "$d" | grep -q '^data\.tar' || echo "BAD: $d"; done
+
+# installed set, and no broken deps
+docker run --rm unifi-unvr-emu:latest dpkg-query -W -f='${Package}\n' | wc -l
+docker run --rm unifi-unvr-emu:latest dpkg --audit
+
+# the three things this repo exists to do
+docker run --rm unifi-unvr-emu:latest grep -c flockStorageDisk /usr/share/unifi-core/app/service.js
+docker run --rm unifi-unvr-emu:latest grep '^PermitRootLogin' /etc/ssh/sshd_config
+docker run --rm unifi-unvr-emu:latest ls -l /etc/systemd/system/multi-user.target.wants/fix-protect-perms.service
+
+# inspecting an intermediate state
+docker build --target firmware -t dbg:fw .   # stops after the debs are installed
+docker build --target patched  -t dbg:pt .   # stops after service.js is rewritten
+```
+
+---
+
 ## Cost summary
 
 | Failure | Presented as | Actually |

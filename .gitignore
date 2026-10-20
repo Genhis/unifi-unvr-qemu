@@ -8,3 +8,11 @@ firmware/
 # local build noise
 put-deb-files-here/
 put-version-file-here/
+
+# local runtime state: docker-compose bind-mounts ./storage/{srv,data,persistent}
+# here for testing. Recordings, the postgres cluster and Protect state must
+# never end up in git.
+storage/
+
+#dev cache
+cache/

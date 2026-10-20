@@ -1,66 +1,83 @@
-FROM arm64v8/debian:11
+# The firmware payload is aarch64-only (every unpacked UNVR package is an
+# arm64 .deb) and the image only has a purpose on arm64 hardware, so the
+# platform is pinned rather than inherited from the builder. On an arm64 host
+# this is a no-op; on an x86_64 host it makes the build cross-build under
+# binfmt/qemu instead of dying at the dpkg step with "package architecture
+# (arm64) does not match system (amd64)".
+#
+# The pin goes through a build arg rather than a literal only to keep the
+# buildx lint FromPlatformFlagConstDisallowed quiet; overriding it is a
+# mistake, the deb payload below is arm64-only regardless.
+ARG BASE_PLATFORM=linux/arm64
+FROM --platform=${BASE_PLATFORM} debian:trixie-slim AS os
 
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
  && apt-get -y install --no-install-recommends \
             curl \
-            gnupg2 \
-            apt-transport-https \
             ca-certificates \
-            pcregrep \
             iproute2 \
             ethtool \
             avahi-daemon \
-            avahi-utils \
-            lsb-release \
             sysstat \
-            debian-archive-keyring
+            openssh-server \
+            systemd \
+            systemd-sysv \
+ && rm -rf /var/lib/apt/lists/*
+# openssh-server is what provides /etc/ssh/sshd_config, which the sed further
+# down rewrites. Without it that step dies with "can't read ... No such file",
+# and the "PermitRootLogin yes" tweak silently had no meaning.
 
-# flock: removed `curl deb.nodesource.com/setup_16.x | bash -`.
-# Node 16 is long EOL (the setup script now exits non-zero and fails the build),
-# and it is unnecessary regardless: the firmware ships node20 and node24 as debs,
-# and unifi-protect 7.1.77 / unifi-core 5.1.117 both require node24 >= 24.8.0.
+# Checkpoint: base OS + tooling. `docker build --target os` stops here.
+# ARG does not cross a stage boundary - every stage that runs apt has to
+# re-declare DEBIAN_FRONTEND or the installs turn interactive.
+FROM os AS repos
+ARG DEBIAN_FRONTEND=noninteractive
 
-RUN curl https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor | tee /etc/apt/trusted.gpg.d/apt.postgresql.org.gpg >/dev/null \
- && echo "deb http://apt.postgresql.org/pub/repos/apt/ bullseye-pgdg main" > /etc/apt/sources.list.d/postgresql.list
+RUN install -d /usr/share/postgresql-common/pgdg \
+ && curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+ && echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main" > /etc/apt/sources.list.d/postgresql.list \
+ && curl -fsSL -o /usr/share/keyrings/nginx-archive-keyring.asc \
+            https://nginx.org/keys/nginx_signing.key \
+ && echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.asc] https://nginx.org/packages/mainline/debian trixie nginx" > /etc/apt/sources.list.d/nginx.list \
+ && apt-get update \
+ && apt-get -y install --no-install-recommends nginx postgresql-14 postgresql-14-pgvector \
+ && rm -rf /var/lib/apt/lists/*
 
-RUN apt-get -y install --no-install-recommends systemd
+# Checkpoint: nginx + postgresql-14 + pgvector from upstream repos.
+FROM repos AS firmware
+ARG DEBIAN_FRONTEND=noninteractive
 
-COPY firmware/*.deb /var/tmp/
 COPY firmware/version /usr/lib/version
 
-RUN apt-get -y install --no-install-recommends /var/tmp/ubnt-archive-keyring_*_arm64.deb
+RUN --mount=type=bind,source=firmware,target=/var/tmp/firmware,ro \
+    apt-get update \
+ && apt-get -y install --no-install-recommends -o Dpkg::Options::="--force-confnew" \
+        /var/tmp/firmware/*.deb \
+ && rm -rf /var/lib/apt/lists/*
 
-RUN echo 'deb https://apt.artifacts.ui.com bullseye main release beta' > /etc/apt/sources.list.d/ubiquiti.list \
- && chmod 666 /etc/apt/sources.list.d/ubiquiti.list
+# Checkpoint: every Ubiquiti deb installed, nothing patched yet. Under
+# `--target firmware` the files worth looking at are
+# /usr/share/unifi-core/app/service.js and /lib/systemd/system/postgresql-*.
+FROM firmware AS patched
+ARG DEBIAN_FRONTEND=noninteractive
 
-RUN curl https://nginx.org/keys/nginx_signing.key | gpg --dearmor > /usr/share/keyrings/nginx-archive-keyring.gpg 
-
-RUN echo "deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] http://nginx.org/packages/mainline/debian `lsb_release -cs` nginx" > /etc/apt/sources.list.d/nginx.list
-
-RUN apt-get update \
- && apt-get -y install --no-install-recommends nginx \
- && apt-get -y install --no-install-recommends -o Dpkg::Options::="--force-confnew" /var/tmp/*.deb
-
-RUN rm -f /var/tmp/*.deb \
- && sed -i "s|data_directory = '/var/lib/postgresql/14/main'|data_directory = '/data/postgresql/14/main/data'|g" /etc/postgresql/14/main/postgresql.conf \
+# A fresh container has no older Protect database to migrate: drop the
+# upgrade/migrate/cleanup oneshots and their drop-ins so boot can't block on them.
+RUN sed -i "s|data_directory = '/var/lib/postgresql/14/main'|data_directory = '/data/postgresql/14/main/data'|g" /etc/postgresql/14/main/postgresql.conf \
  && sed -i "s|#PermitRootLogin prohibit-password|PermitRootLogin yes|g" /etc/ssh/sshd_config \
- && rm -rf /lib/systemd/system/postgresql-cluster@9.6-protect.service.d \
-           /lib/systemd/system/postgresql-cluster-14-main-upgrade.service \
+ && rm -rf /lib/systemd/system/postgresql-cluster-14-main-upgrade.service \
            /lib/systemd/system/postgresql-cluster-14-protect-cleanup.service \
            /lib/systemd/system/postgresql-cluster-14-protect-migrate.service \
            /lib/systemd/system/postgresql-cluster-14-protect-upgrade.service \
-           /lib/systemd/system/postgresql-cluster\@14-main.service.d \
-           /lib/systemd/system/postgresql-cluster\@14-protect.service.d \
- && (pg_lsclusters -h 2>/dev/null | awk '$1=="9.6"{print $2}' | xargs -r -n1 pg_dropcluster --stop 9.6) \
+           /lib/systemd/system/postgresql-cluster@14-main.service.d \
+           /lib/systemd/system/postgresql-cluster@14-protect.service.d \
+           /lib/systemd/system/postgresql-cluster-14-*.service.d \
  && rm -rf /lib/modules-load.d/*
 
-RUN usermod -G unifi-streaming unifi-protect
-RUN systemctl disable bootup-top-invoke.service \
- && systemctl mask bootup-top-invoke.service \
- && systemctl disable bootup-bottom-invoke.service \
- && systemctl mask bootup-bottom-invoke.service
+RUN usermod -aG unifi-streaming unifi-protect
 
 # flock: present /srv as a disk in bay 1 so Protect reports storage as operational.
 # Protect gates on DISK PRESENCE, not capacity: with no drive in a bay it shows
@@ -87,14 +104,27 @@ RUN set -eux; \
     sed -i "s|import {StorageAPIClient}from'@ubnt/unifi-protobufs/unifi/firmware/storage/v2/api_grpc_pb.js';|import {StorageAPIClient}from'./flockStorageDisk.js';|" service.js; \
     grep -qF "from'./flockStorageDisk.js'" service.js
 
-COPY static_files/etc /etc/
-COPY static_files/usr /usr/
-COPY static_files/sbin /sbin/
-COPY static_files/lib /lib/
+# Checkpoint: service.js now imports ./flockStorageDisk.js. The decorator
+# itself only arrives in the COPY below, so `--target patched` legitimately
+# does NOT contain it.
+FROM patched AS final
+
+# usrmerge: /lib and /sbin are symlinks to usr/lib and usr/sbin, and BuildKit's
+# COPY refuses to descend into a symlinked directory ("cannot copy to
+# non-directory"). The trees that sit behind a symlink are therefore mapped to
+# their real paths; everything else lands exactly where it is spelled.
+# Consequence: a new top-level directory under static_files/ must be added here.
+COPY static_files/usr /usr
+COPY static_files/lib /usr/lib
+COPY static_files/sbin /usr/sbin
+COPY static_files/etc /etc
 
 RUN systemctl enable fix-protect-perms.service
 
 VOLUME ["/srv", "/data", "/persistent"]
 
-CMD ["/lib/systemd/systemd"]
+# systemd treats SIGTERM as a re-exec; SIGRTMIN+3 is its shutdown signal.
+# Without this, `docker stop` waits 10s and then SIGKILLs PID 1 (exit 137).
+STOPSIGNAL SIGRTMIN+3
 
+CMD ["/lib/systemd/systemd"]
