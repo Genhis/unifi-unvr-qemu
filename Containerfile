@@ -176,6 +176,8 @@ COPY static_files/etc /etc
 #                     bays). Upstream masked them because they can erase /srv
 #                     when a new container is created (fd0c292); a later
 #                     rework dropped the mask by accident.
+#   ubnd            - hardware button daemon; with no /dev/input/event0 it
+#                     restarts every 3 s, which costs CPU under qemu.
 #   ssh, avahi      - see the package list at the top; only matter if a
 #                     firmware package pulled them in.
 #
@@ -189,8 +191,26 @@ RUN /usr/local/sbin/unvr-nginx-ports \
  && systemctl mask bootup-top-invoke.service bootup-bottom-invoke.service \
                    ssh.service ssh.socket \
                    avahi-daemon.service avahi-daemon.socket \
+                   ubnd.service \
  && rm -f /etc/ssh/ssh_host_* \
  && test ! -e /etc/postgresql/14/main
+
+# Protect runs its own device discovery, but only on interfaces listed in its
+# config or named br<N> (a real UNVR's LAN is br0). With host networking the
+# LAN is the host's interface (e.g. enp34s0), so Protect never saw unadopted
+# devices, although unifi-core did and showed its adoption pop-up.
+# unvr-protect-interfaces.service adds the host's default-route interface at
+# every boot, through NODE_CONFIG (see static_files/usr/local/sbin/
+# unvr-protect-interfaces). node-config replaces lists, so it needs the
+# firmware's own list, saved here. The build stops if the setting can't be read.
+RUN cd /usr/share/unifi-protect/app \
+ && install -d /usr/lib/unvr-emu \
+ && NODE_ENV=production /usr/bin/node24 -e 'process.stdout.write(JSON.stringify(require("config").get("networkInterfaces")))' \
+        > /usr/lib/unvr-emu/protect-interfaces.json \
+ && v=$(cat /usr/lib/unvr-emu/protect-interfaces.json) \
+ && case "$v" in '["'*'"]') echo "Protect's own discovery interfaces: $v" ;; \
+        *) echo "could not read Protect's networkInterfaces: $v" >&2; exit 1 ;; esac \
+ && systemctl enable unvr-protect-interfaces.service
 
 # Load the qemu workaround into every process, PID 1 included.
 # Must be the last RUN: it applies to all later build steps too.

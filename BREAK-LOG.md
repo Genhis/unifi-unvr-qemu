@@ -144,12 +144,15 @@ Each of these first looked like a firmware problem:
 | empty serial number | `ip route get 8.8.8.8` prints nothing without a default route | `ubnt-tools` falls back to any NIC and persists the serial |
 | `ss` inside the container: `Cannot open netlink socket` | qemu doesn't support the netlink interface `ss` uses | run `ss` on the host (host networking) |
 
-### 10. `bootup-*-invoke` must stay masked
+### 10. `bootup-*-invoke` must stay masked; `ubnd` is masked too
 
 These hardware bring-up units (LEDs, fans, drive bays) were masked upstream
 because they can erase `/srv` when a new container is created. A later rewrite
 of the Dockerfile dropped the mask by accident. They are masked in the
 Containerfile's final stage.
+
+`ubnd`, the hardware button daemon, restarted every 3 s
+(`/dev/input/event0: Permission denied`), costing CPU under qemu. Masked as well.
 
 ---
 
@@ -201,6 +204,44 @@ podman exec unifi-unvr grep -A3 '^setupData' /data/unifi-core/config/settings.ya
 
 A wrong username is not reported as such; see entry 8 for what failed logins
 look like.
+
+---
+
+## Device adoption
+
+Checks and troubleshooting: README, "7. Adopting devices".
+
+### 14. Protect only discovers devices on `br*` interfaces
+
+**How it presents:** unifi-core finds a new device and shows the adoption pop-up
+once, but the device never appears in Protect → Devices, and Adopt only opens
+Protect's device list. Protect's `discovery.client.log` stays empty.
+
+**Cause:** Protect runs its own discovery, and `getNetworkInterfaces` only keeps
+interfaces from its config (`br0`, `eth0`, …) or matching `/^br\d+$/`. With host
+networking the LAN is the host's interface (`enp34s0`), so Protect created no
+discovery client. unifi-core has no such filter.
+
+**Fix:** Protect reads its config with node-config, which lays the
+`NODE_CONFIG` environment variable over the config files. The build saves the
+firmware's own list; at every boot `unvr-protect-interfaces.service` adds the
+host's default-route interface (from `/proc/net/route`) and writes
+`NODE_CONFIG='{"networkInterfaces":[…]}'` for Protect's unit. node-config
+replaces lists, so the firmware's list must be repeated; the single quotes keep
+systemd from stripping the JSON's double quotes.
+
+### 15. A stateful host firewall drops the replies to discovery
+
+**How it presents:** like entry 14, and tcpdump on the host *does* show the
+device's replies (tcpdump sees packets before nftables).
+
+**Cause:** the probe goes to `255.255.255.255:10001`, so conntrack records that
+as the connection. The device answers from its own address, which doesn't match,
+so the reply counts as a new inbound packet and the default-drop policy drops it.
+
+**Fix:** allow UDP from source port 10001 on the LAN to the ephemeral port range.
+Adoption was tested with an empty ruleset; the suggested rules in the README are
+untested.
 
 ---
 

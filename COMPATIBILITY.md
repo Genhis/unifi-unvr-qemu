@@ -18,19 +18,21 @@ the running system wins.
 behind it works.
 
 **Verified so far:** boot, web UI, console setup and login, restart without data
-loss. Camera adoption, streaming, PTZ and smart detection were verified upstream on
+loss, discovery and adoption of a UP-AirQuality sensor, which survives recreating the
+container.
+Camera adoption, streaming, PTZ and smart detection were verified upstream on
 native arm64 with firmware 5.1.19 (UVC G5 PTZ), not yet here.
 
 ## Applications
 
 | Component | Status | Notes |
 |---|---|---|
-| `unifi-protect` | 🟢 | Adoption, recording, Protect UI, events |
+| `unifi-protect` | 🟠 | Adoption, recording, Protect UI, events. Code untouched; its config gets the host's LAN interface via `NODE_CONFIG`, or its discovery ignores the LAN (BREAK-LOG 14) |
 | `unifi-core` | 🟠 | One import rewritten so storage state goes through `flockStorageDisk.js`; API, auth and UI otherwise untouched |
 | `uos`, `uos-agent`, `uos-discovery-client` | 🟢 | UniFi OS layer, LAN discovery (UDP 10001), setup wizard |
 | `ulp-go`, `unifi-directory`, `ucs-agent`, `uid-agent` | 🟢 | Accounts and sessions. `ulp-go` reaches `ubnt-tools` through the sudo shim |
 | `ai-feature-console`, `ai-feature-controller` | 🟢 | Smart detection; untested under emulation and likely slow |
-| `ds`, `ms`/`msf`/`msp`/`msr`/`mst`, `ubnd` | 🟢 | Camera-facing controller (`:7442`), media servers (`:7550`), snapshots (`:7444`) |
+| `ds`, `ms`/`msf`/`msp`/`msr`/`mst` | 🟢 | Camera-facing controller (`:7442`), media servers (`:7550`), snapshots (`:7444`) |
 
 ## Runtime
 
@@ -50,6 +52,7 @@ native arm64 with firmware 5.1.19 (UVC G5 PTZ), not yet here.
 | `ubnt-tools` (board identity) | 🟡 | Reports a UNVR4 (`0xea16`), a random UUID (`/data/uuid.txt`) and a serial from a host NIC MAC, fixed after first use (`/data/serial.txt`). Cloud/remote access expects a real registered serial, so it is unreliable |
 | Drive enclosure (i2c `ui-ese`, `ui-hdd-pwrctl`) | 🔴 | Absent; root cause of the storage gap below |
 | LEDs, fans, RPS, SFP, HAL, SMART | 🔴 | No hardware telemetry |
+| `ubnd` (hardware button) | 🔴 | Masked; restarted every 3 s without `/dev/input/event0` |
 | `bootup-top-invoke`, `bootup-bottom-invoke` | 🔴 | Masked: they can erase `/srv` on a new container (BREAK-LOG 10) |
 | `kmod`, `linux-image` | 🔴 | Host kernel is used |
 | `ble-http-transport` | 🔴 | No Bluetooth onboarding; use the web wizard |
@@ -73,3 +76,4 @@ native arm64 with firmware 5.1.19 (UVC G5 PTZ), not yet here.
 | No netlink sock_diag | `ss` fails inside the container; run it on the host |
 | Hostname, `/etc/hosts` | Managed by Podman; UniFi's attempts to change them fail harmlessly |
 | No cron | Console stays on UTC |
+| Host networking | The LAN interface isn't `br0`; Protect's discovery is told about it at every boot. A stateful host firewall drops discovery replies (BREAK-LOG 15) |

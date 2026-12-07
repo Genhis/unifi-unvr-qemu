@@ -1,0 +1,11 @@
+[Unit]
+Description=Add the host's LAN interface to Protect's device discovery
+Before=unifi-protect.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/unvr-protect-interfaces
+
+[Install]
+WantedBy=multi-user.target

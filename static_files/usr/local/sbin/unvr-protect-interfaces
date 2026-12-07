@@ -1,0 +1,46 @@
+#!/bin/sh
+# Tell Protect's device discovery about the host's LAN interface.
+#
+# Protect only discovers devices on interfaces listed in its config or named
+# br<N> (a real UNVR's LAN is br0). With host networking the LAN is the host's
+# interface, so Protect would never see new devices. Protect reads its config
+# with node-config, which lays the NODE_CONFIG environment variable over its
+# config files. node-config replaces lists rather than merging them, so the
+# value is the firmware's own list (saved at build time) plus:
+#   - the interfaces in /data/unvr-lan-interfaces, if that file exists
+#     (one or more names, separated by spaces or newlines), otherwise
+#   - every interface with an IPv4 default route, otherwise
+#   - every physical NIC.
+# Runs at every boot (unvr-protect-interfaces.service), so a renamed
+# interface needs no rebuild. Reads /proc/net/route: netlink is unreliable
+# under qemu-user.
+set -eu
+
+base=/usr/lib/unvr-emu/protect-interfaces.json
+out=/run/unvr-protect-interfaces.env
+
+if [ -s /data/unvr-lan-interfaces ]; then
+    ifaces=$(tr -s ' \t' '\n\n' < /data/unvr-lan-interfaces)
+else
+    ifaces=$(awk 'NR > 1 && $2 == "00000000" && $8 == "00000000" { print $1 }' /proc/net/route)
+fi
+if [ -z "$ifaces" ]; then
+    for path in /sys/class/net/*; do
+        [ -e "$path/device" ] && ifaces="$ifaces ${path##*/}"
+    done
+fi
+
+list=$(cat "$base")            # e.g. ["br0","eth0","eth1"]
+for i in $ifaces; do
+    case "$i" in
+        *[!A-Za-z0-9._-]*|'') echo "ignoring invalid interface name: $i" >&2; continue ;;
+    esac
+    case "$list" in
+        *"\"$i\""*) ;;
+        *) list="${list%]},\"$i\"]" ;;
+    esac
+done
+
+# Single quotes: systemd would otherwise strip the JSON's double quotes.
+printf "NODE_CONFIG='{\"networkInterfaces\":%s}'\n" "$list" > "$out"
+echo "Protect discovery interfaces: $list"

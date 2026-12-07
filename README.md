@@ -7,8 +7,8 @@ without a Cloud Key, UDM or UNVR.
 
 Rootless Podman, no privileged ports, no system service: started and stopped by hand.
 
-Status: boots, survives `stop.sh` / `start.sh`, and keeps the console account.
-Device adoption is not tested yet on this platform. Tested with UNVR firmware
+Status: boots, survives `stop.sh` / `start.sh`, keeps the console account, and
+adopts a UP-AirQuality PoE sensor (see [7. Adopting devices](#7-adopting-devices)). Tested with UNVR firmware
 **6.0.11** (`unifi-protect 7.2.105`, `unifi-core 6.0.123`) on a Debian 13 x86-64 host.
 
 > **It ships no Ubiquiti software.** You download the firmware yourself from
@@ -78,6 +78,7 @@ If you edit `firmware/` by hand (e.g. swap in a newer Protect deb), regenerate i
 | `usr/bin/sudo` | setuid has no effect under QEMU, so `sudo` never becomes root. `ulp-go` (sign-in service) needs `sudo ubnt-tools id`; the shim runs that directly and logs anything else (`journalctl -t sudo-shim`). The real sudo is diverted to `sudo.real`. |
 | `sbin/ubnt-tools` | Board identity. Works without a default route; keeps the serial in `/data/serial.txt`. |
 | `etc/systemd/system/unvr-identity.service` | Creates the identity files as root at boot, before `ulp-go` needs them. |
+| `usr/local/sbin/unvr-protect-interfaces`, `etc/systemd/system/unvr-protect-interfaces.service`, `etc/systemd/system/unifi-protect.service.d/zz-unvr.conf` | Protect only looks for new devices on `br*` interfaces (a real UNVR's LAN is `br0`). At every boot this adds the host's default-route interface to Protect's list through `NODE_CONFIG`. |
 | `sbin/nginx`, `usr/local/sbin/unvr-nginx-ports`, `etc/systemd/system/unvr-nginx-ports.{path,service}`, `etc/systemd/system/nginx.service.d/zz-unvr-ports.conf` | Move nginx from 443/80 to 8443/8080 before every start, reload and config test, including the reloads `unifi-core` runs itself. The real nginx is diverted to `nginx.real`. |
 
 Other changes in the `Containerfile`:
@@ -86,7 +87,9 @@ Other changes in the `Containerfile`:
 - sshd and avahi are not installed (and masked should a firmware package pull them
   in). Use `podman exec`.
 - The hardware boot scripts (`bootup-*-invoke`) are masked; upstream found they can
-  erase `/srv` on new container creation.
+  erase `/srv` on new container creation. The button daemon `ubnd` is masked too.
+- Protect's own list of discovery interfaces is saved at build time
+  (`/usr/lib/unvr-emu/protect-interfaces.json`) for the boot-time script above.
 
 ## 1. Host packages (admin account)
 
@@ -139,7 +142,8 @@ podman run --rm --entrypoint ls localhost/unifi-unvr-emu:latest -la /etc/postgre
   `persistent/`, plus a fixed `machine-id`). `UNVR_HOME=/some/path` changes that.
 - **Later runs:** start the same container again, so nothing inside it is lost.
 - **After a rebuild:** recreate the container on purpose with
-  `UNVR_RECREATE=1 ./start.sh`. Your data in `~/unvr` stays.
+  `UNVR_RECREATE=1 ./start.sh`. Your data in `~/unvr` stays, including adopted
+  devices.
 
 Follow the boot with `podman exec -it unifi-unvr journalctl -f` (Ctrl-C leaves;
 the container keeps running).
@@ -165,7 +169,8 @@ Ports the container takes on the host (they must be free):
 | 6080, 6443, 6666, 9080, 9081, 9443, 9680, 11002, 11010, 11011, 11051, 11081, 11082, 13080 | UniFi OS services |
 | UDP 10001 | Device discovery |
 
-If the host has an inbound firewall, allow 8443 and the device ports from the LAN.
+If the host has an inbound firewall, see "Firewall" in section 7 first: a usual
+stateful ruleset drops the devices' replies to discovery, and nothing can be adopted.
 
 ## 5. Console setup
 
@@ -212,6 +217,50 @@ podman exec unifi-unvr sh -c 'grep -hE "database system was|automatic recovery" 
 podman exec unifi-unvr sh -c 'journalctl -b --no-pager | grep -c "creating cluster"'    # 0 = no database recreated
 ```
 Both databases should say `database system was shut down at …`.
+
+## 7. Adopting devices
+
+New devices on the LAN appear in Protect → Devices with an Adopt option. Tested with
+a UP-AirQuality sensor (white LED = waiting for adoption, blue = adopted; its
+coloured ring shows air quality, not network state).
+
+**Which interface Protect scans.** At every boot `unvr-protect-interfaces` adds the
+host's default-route interface to Protect's discovery list. If your devices are on
+another interface, put its name in `~/unvr/data/unvr-lan-interfaces` (several names
+separated by spaces) and restart the container. To see what Protect got:
+```bash
+podman exec unifi-unvr systemctl status unvr-protect-interfaces --no-pager | tail -n 2
+```
+
+**Firewall.** The console sends discovery probes to `255.255.255.255:10001`, and
+devices answer from their own address. conntrack doesn't match that answer to the
+probe, so a stateful ruleset (`ct state established,related accept`, then drop)
+drops it and nothing can be adopted. Allow it explicitly, plus the UI and device
+ports (untested, adjust to your LAN):
+```nft
+ip saddr 192.168.1.0/24 udp sport 10001 udp dport 32768-60999 accept   # discovery replies
+ip saddr 192.168.1.0/24 udp dport 10001 accept                          # device announcements
+ip saddr 192.168.1.0/24 tcp dport { 8443, 8080, 7440-7451, 7550, 7552, 7600, 7700-7707, 7888 } accept
+```
+Keep PostgreSQL (5432, 5433) and the other UniFi OS ports closed to the LAN.
+
+**If a device doesn't show up**, in this order:
+1. `sudo tcpdump -ni <lan-if> udp port 10001` on the host: probes go out from two
+   source ports (unifi-core changes it every second, Protect keeps one), and the
+   device replies. No replies: cabling, PoE, VLAN or subnet. Replies but no device:
+   check the firewall (tcpdump sees packets before nftables drops them).
+2. unifi-core's view: `/data/unifi-core/logs/discovery.client.log`. A one-time
+   "new device" pop-up comes from here, not from Protect.
+3. Protect's view: `/srv/unifi-protect/logs/discovery.client.log` must not be
+   empty. If it is, check `NODE_CONFIG` in Protect's environment:
+   `podman exec unifi-unvr sh -c 'tr "\0" "\n" < /proc/$(systemctl show -p MainPID --value unifi-protect)/environ | grep NODE_CONFIG'`
+4. Adoption itself: `tail -F /srv/unifi-protect/logs/devices.*.log` while clicking Adopt.
+5. Only then factory-reset the device, after removing any stale entry in Protect.
+
+**Recreating the container keeps adoptions** (tested with `UNVR_RECREATE=1`).
+Protect stores devices and its device certificate in its PostgreSQL database under
+`/data`; `/etc/unifi-protect/jsonDb` inside the container is only an export it
+rewrites from there.
 
 ## Backups
 
@@ -263,6 +312,8 @@ These appear in `/data/unifi-core/logs/errors.log` and don't affect the UI:
 | `Storage state unknown (ustorage disconnected …)` | Faked storage. Blocks web power-off and firmware updates. |
 | `ULP does not appear to be running` / `ECONNREFUSED 127.0.0.1:11052` shortly after boot | Services starting in a different order; goes away once everything is up |
 | `nginx: [warn] could not build optimal proxy_headers_hash` | Warning only; nginx works around it |
+| `Failed to fetch cloud status` / `AJV_PARSE_ERROR … cloudStatusResponseZodSchema` (Protect) | Offline setup without a cloud account; may affect Alarm Manager |
+| `SpaceState` / `PeripheralState stream error … UNAVAILABLE` (Protect) | Faked hardware state services |
 
 ## Troubleshooting
 
@@ -286,8 +337,11 @@ To inspect an intermediate build state, stop at a stage:
 
 ## Not done yet
 
-- **Adoption** of PoE devices (sensors), and sensor history, are untested here.
-  Upstream adopted a UVC G5 PTZ with streaming and PTZ on native arm64.
+- **Adoption** works for a UP-AirQuality sensor; whether it survives recreating
+  the container, sensor history and alerts are untested. Cameras are untested here
+  (upstream adopted a UVC G5 PTZ on native arm64).
+- **Firewall:** all tests ran with an empty host ruleset; the rule in section 7 is
+  untested.
 - **Full-time recording** may still be gated: the storage shim fakes a disk but no
   primary space (COMPATIBILITY.md, Storage).
 - **Restrictions on the host**:
