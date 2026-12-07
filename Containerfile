@@ -56,7 +56,7 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 COPY firmware/version /usr/lib/version
 # The debs below come in through a bind mount, and bind-mount contents are not
-# part of the build cache key (BREAK-LOG 21). firmware/MANIFEST holds the
+# part of the build cache key (BREAK-LOG 7). firmware/MANIFEST holds the
 # sha256 of every deb, so copying it here makes the cache key follow the
 # actual packages: new debs -> new MANIFEST -> this layer and the install
 # below are rebuilt. It also records in the image which payload it was built

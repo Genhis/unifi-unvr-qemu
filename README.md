@@ -58,7 +58,7 @@ The `Containerfile` installs the debs through a bind mount
 (`RUN --mount=type=bind,source=firmware,...`). The contents of a bind mount are
 **not** part of the build cache key, so without help a rebuild after extracting
 different debs reports that layer as cached and silently keeps the old packages
-(BREAK-LOG 21). The `Containerfile` therefore copies `MANIFEST` into the image
+(BREAK-LOG 7). The `Containerfile` therefore copies `MANIFEST` into the image
 just before the install. Different debs give a different MANIFEST, which
 invalidates the cache from that point, so the packages are installed again. As a
 side effect, every image records which payload it was built from, in
@@ -174,7 +174,7 @@ If the host has an inbound firewall, allow 8443 and the device ports from the LA
    still slow to answer, the owner account may not get created.
 3. Offline setup works. It doesn't ask for a username; the owner is stored under the
    name in `setupData.username` (`admin` in testing with 6.0.11; older firmware used
-   `root`, see BREAK-LOG 11):
+   `root`, see BREAK-LOG 13):
    ```bash
    podman exec unifi-unvr grep -A3 '^setupData' /data/unifi-core/config/settings.yaml
    ```
@@ -309,7 +309,7 @@ A fork of [`volopasse/unifi-unvr-emu`](https://github.com/volopasse/unifi-unvr-e
 This fork retargets it to x86-64 hosts and rootless Podman. The storage approach is
 credited to [dciancu](https://github.com/dciancu/unifi-protect-unvr-docker-arm64).
 
-**Licensing:** see [`NOTICE`](NOTICE).
+**No licence.** The upstream repositories carry none, so this one asserts none either.
 
 Disclaimer: the creators of this repo are not affiliated with Ubiquiti Networks in
 any way and no license or warranty is provided or implied. Use at your own risk.
