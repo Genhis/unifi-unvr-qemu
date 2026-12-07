@@ -22,6 +22,10 @@ ARG DEBIAN_FRONTEND=noninteractive
 # fight the host's for port 22 and avahi would announce a second mDNS host on
 # the LAN. Use `podman exec`. If a firmware package pulls either in as a
 # dependency, it is masked further down.
+#
+# Changing what is installed can renumber the system users (IDs are handed out
+# in install order). unvr-remap-ids.service re-owns the files in the volumes
+# at the next boot, so existing installs keep working (BREAK-LOG 16).
 RUN apt-get update \
  && apt-get -y install --no-install-recommends \
             curl \
@@ -186,6 +190,7 @@ COPY static_files/etc /etc
 RUN /usr/local/sbin/unvr-nginx-ports \
  && grep -q map_hash_bucket_size /etc/nginx/nginx.conf \
  && systemctl enable fix-protect-perms.service \
+                     unvr-remap-ids.service \
                      unvr-identity.service \
                      unvr-nginx-ports.path \
  && systemctl mask bootup-top-invoke.service bootup-bottom-invoke.service \

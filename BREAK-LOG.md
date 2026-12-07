@@ -243,6 +243,40 @@ so the reply counts as a new inbound packet and the default-drop policy drops it
 Adoption was tested with an empty ruleset; the suggested rules in the README are
 untested.
 
+### 16. A changed package list renumbers the service users
+
+**How it presents:** after rebuilding with a shorter base package list and
+recreating the container, PostgreSQL fails with `Could not create log file
+/var/log/postgresql/postgresql-14-main.log` and systemd result `protocol`
+(`Can't open PID file`). Everything that needs the database restart-loops
+(`unifi-core`, `ulp-go`, `unifi-directory`, `ucs-agent`, Protect): high CPU,
+memory going up and down, no web UI.
+
+**Cause:** system users get their numeric IDs at build time, in install order.
+Dropping `openssh-server` and `avahi-daemon` (their `sshd` and `avahi` users)
+moved `postgres` from 994 to 996. The database under `/data` stayed owned by
+994; `pg_ctlcluster` runs as the data directory's owner, and that user can't
+write to `/var/log/postgresql`. Compare `ls -lnd /data/postgresql/14/main` with
+`getent passwd postgres`.
+
+**Fix:** `unvr-remap-ids.service` runs before anything uses the volumes. It
+keeps the users and groups the volumes were last used with in
+`/data/.unvr-emu/`, and when the image gives a name a different ID it re-owns
+every file in `/data`, `/srv` and `/persistent` in one pass.
+
+**Volumes from before the record existed** (made with an image without this
+service) are recorded as they are on first boot, unless `/data/postgresql`
+belongs to a different ID than the image's `postgres`. Then the service refuses
+to guess, fails, and nothing comes up. Seed the record from the image the volumes
+were made with, then recreate:
+```bash
+podman images -a                          # the old image: untagged <none>, older than the current one
+mkdir -p ~/unvr/data/.unvr-emu
+podman run --rm --entrypoint cat <old-image-id> /etc/passwd > ~/unvr/data/.unvr-emu/passwd
+podman run --rm --entrypoint cat <old-image-id> /etc/group  > ~/unvr/data/.unvr-emu/group
+UNVR_RECREATE=1 ./start.sh
+```
+
 ---
 
 ## Packaging inventory: what is deliberately absent

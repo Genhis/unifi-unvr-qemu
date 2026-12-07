@@ -86,6 +86,8 @@ Other changes in the `Containerfile`:
   `pg-cluster-setup` wiped the main database, which holds all accounts, on every boot.
 - sshd and avahi are not installed (and masked should a firmware package pull them
   in). Use `podman exec`.
+- File owners in the volumes follow the image's user IDs: `unvr-remap-ids.service`
+  re-owns them at boot if a rebuild renumbered the service users (see "User IDs").
 - The hardware boot scripts (`bootup-*-invoke`) are masked; upstream found they can
   erase `/srv` on new container creation. The button daemon `ubnd` is masked too.
 - Protect's own list of discovery interfaces is saved at build time
@@ -288,6 +290,19 @@ UNVR_RECREATE=1 ./start.sh
 Take a backup first. The new MANIFEST makes the build reinstall the packages. A new
 firmware can break any of the workarounds: the build stops with an error if the
 storage patch no longer applies, and other problems only show at boot.
+
+### User IDs
+
+The service users (`postgres`, `unifi-protect`, `ms`, …) get their numeric IDs when
+the image is built, in install order, so a rebuild with a changed package list can
+renumber them. The files in `~/unvr` keep the old numbers. At every boot
+`unvr-remap-ids` compares the image's users with the ones recorded in
+`~/unvr/data/.unvr-emu/` and re-owns the files of any user whose ID changed. That
+boot takes longer, since it walks all of `/srv`. See what happened with
+`podman exec unifi-unvr journalctl -b -u unvr-remap-ids`.
+
+Volumes from before this was added have no record and must be seeded once from
+the old image if their IDs differ: see BREAK-LOG 16.
 
 ## Starting over
 

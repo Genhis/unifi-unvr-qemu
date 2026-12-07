@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""Keep file owners in /data, /srv and /persistent in step with this image.
+
+System users (postgres, unifi-protect, ms, ...) get their numeric IDs when the
+image is built, in install order. Adding or removing a package that creates a
+user renumbers the users created after it, but the files in the volumes keep
+the old numbers, so an existing install stops working (BREAK-LOG 16).
+
+This runs at every boot, before any service uses the volumes:
+
+  * The users and groups the volumes were last used with are recorded in
+    /data/.unvr-emu/{passwd,group}.
+  * If this image gives any of those names a different ID, every file in the
+    volumes owned by an old ID is given the new one, in a single pass (so IDs
+    that swap between users are handled correctly). Names that exist on only
+    one side, and IDs that belong to no recorded name, are left alone.
+  * The record is then updated to this image.
+
+Without a record (a fresh /data, or volumes from before this script existed),
+the current IDs are recorded, unless /data/postgresql already belongs to a
+different user ID than this image's postgres: then the volumes were made with
+other IDs, nothing is changed, and the script fails with instructions.
+
+UNVR_REMAP_DRY_RUN=1 only reports what would change.
+"""
+import os
+import sys
+
+STATE = "/data/.unvr-emu"
+ROOTS = ("/data", "/srv", "/persistent")
+CANARY = "/data/postgresql/14/main"
+DRY_RUN = os.environ.get("UNVR_REMAP_DRY_RUN") == "1"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def load(path):
+    """name -> id from a passwd or group file."""
+    ids = {}
+    with open(path) as f:
+        for line in f:
+            fields = line.rstrip("\n").split(":")
+            if len(fields) > 3 and fields[2].isdigit():
+                ids[fields[0]] = int(fields[2])
+    return ids
+
+
+def save():
+    if DRY_RUN:
+        return
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    for name in ("passwd", "group"):
+        tmp = os.path.join(STATE, name + ".tmp")
+        with open("/etc/" + name) as src, open(tmp, "w") as dst:
+            dst.write(src.read())
+        os.replace(tmp, os.path.join(STATE, name))
+
+
+def translation(old, new):
+    """old id -> new id, for names whose ID changed."""
+    return {old[n]: new[n] for n in old if n in new and old[n] != new[n]}
+
+
+def remap(umap, gmap):
+    changed = errors = 0
+
+    def fix(path):
+        nonlocal changed, errors
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return
+        uid = umap.get(st.st_uid, st.st_uid)
+        gid = gmap.get(st.st_gid, st.st_gid)
+        if (uid, gid) == (st.st_uid, st.st_gid):
+            return
+        changed += 1
+        if DRY_RUN:
+            if changed <= 20:
+                log(f"would change {st.st_uid}:{st.st_gid} -> {uid}:{gid}  {path}")
+            return
+        try:
+            os.lchown(path, uid, gid)
+            # chown clears setuid/setgid bits on files; put them back.
+            if not os.path.islink(path) and st.st_mode & 0o6000:
+                os.chmod(path, st.st_mode & 0o7777)
+        except OSError as e:
+            errors += 1
+            log(f"cannot change owner of {path}: {e}")
+
+    for root in ROOTS:
+        if not os.path.isdir(root):
+            continue
+        fix(root)
+        for dirpath, dirnames, filenames in os.walk(root):
+            for name in dirnames + filenames:
+                fix(os.path.join(dirpath, name))
+    return changed, errors
+
+
+def main():
+    cur_u, cur_g = load("/etc/passwd"), load("/etc/group")
+    rec_u_path, rec_g_path = os.path.join(STATE, "passwd"), os.path.join(STATE, "group")
+
+    if not os.path.exists(rec_u_path):
+        pg = cur_u.get("postgres")
+        if os.path.isdir(CANARY) and os.lstat(CANARY).st_uid != pg:
+            log(f"ERROR: {CANARY} belongs to user ID {os.lstat(CANARY).st_uid}, but postgres "
+                f"is {pg} in this image. These volumes were made with different user IDs "
+                f"and there is no record of them in {STATE}.")
+            log("Put the old image's /etc/passwd and /etc/group into "
+                f"{STATE}/ (see BREAK-LOG 16) and restart the container.")
+            return 1
+        log(f"recording this image's user IDs in {STATE}")
+        save()
+        return 0
+
+    umap = translation(load(rec_u_path), cur_u)
+    gmap = translation(load(rec_g_path), cur_g)
+    if not umap and not gmap:
+        save()
+        return 0
+
+    log(f"user IDs changed (old -> new): {umap or 'none'}; group IDs: {gmap or 'none'}")
+    changed, errors = remap(umap, gmap)
+    log(f"{'would change' if DRY_RUN else 'changed'} the owner of {changed} files, {errors} errors")
+    if errors:
+        log("record not updated; fix the errors above and restart")
+        return 1
+    save()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

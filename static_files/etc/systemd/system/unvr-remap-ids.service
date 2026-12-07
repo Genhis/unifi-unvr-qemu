@@ -1,0 +1,18 @@
+[Unit]
+Description=Match file owners in /data, /srv and /persistent to this image's user IDs
+# Before anything else touches the volumes. Normally a few seconds; after an
+# image change that renumbered users, as long as it takes to walk /srv.
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+RequiresMountsFor=/data /srv /persistent
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/unvr-remap-ids
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=sysinit.target
