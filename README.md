@@ -7,8 +7,9 @@ without a Cloud Key, UDM or UNVR.
 
 Rootless Podman, no privileged ports, no system service: started and stopped by hand.
 
-Status: boots, survives `stop.sh` / `start.sh`, keeps the console account, and
-adopts a UP-AirQuality PoE sensor (see [7. Adopting devices](#7-adopting-devices)). Tested with UNVR firmware
+Status: extracts, builds and boots from scratch, survives `stop.sh` / `start.sh` and
+recreating the container, keeps the console account, and adopts a UP-AirQuality PoE
+sensor (see [7. Adopting devices](#7-adopting-devices)). Tested with UNVR firmware
 **6.0.11** (`unifi-protect 7.2.105`, `unifi-core 6.0.123`) on a Debian 13 x86-64 host.
 
 > **It ships no Ubiquiti software.** You download the firmware yourself from
@@ -237,14 +238,20 @@ podman exec unifi-unvr systemctl status unvr-protect-interfaces --no-pager | tai
 **Firewall.** The console sends discovery probes to `255.255.255.255:10001`, and
 devices answer from their own address. conntrack doesn't match that answer to the
 probe, so a stateful ruleset (`ct state established,related accept`, then drop)
-drops it and nothing can be adopted. Allow it explicitly, plus the UI and device
-ports (untested, adjust to your LAN):
+drops it and nothing can be adopted. These rules, added to an input chain with
+`policy drop`, were tested with discovery, the web UI and sensor reconnects
+(adjust `LAN`):
 ```nft
-ip saddr 192.168.1.0/24 udp sport 10001 udp dport 32768-60999 accept   # discovery replies
-ip saddr 192.168.1.0/24 udp dport 10001 accept                          # device announcements
-ip saddr 192.168.1.0/24 tcp dport { 8443, 8080, 7440-7451, 7550, 7552, 7600, 7700-7707, 7888 } accept
+define LAN = 192.168.1.0/24
+# in table inet filter, chain input, after "ct state established,related accept":
+ip saddr $LAN udp sport 10001 udp dport 32768-60999 accept   # discovery replies
+ip saddr $LAN udp dport 10001 accept                          # device announcements
+ip saddr $LAN tcp dport { 8443, 8080 } accept                 # web UI
+ip saddr $LAN tcp dport { 7440-7451, 7550, 7552, 7600, 7700-7707, 7888 } accept   # Protect devices
 ```
-Keep PostgreSQL (5432, 5433) and the other UniFi OS ports closed to the LAN.
+Everything else, PostgreSQL (5432, 5433) and the other UniFi OS ports included,
+stays closed to the LAN. `32768-60999` is Linux's default ephemeral port range
+(`sysctl net.ipv4.ip_local_port_range`).
 
 **If a device doesn't show up**, in this order:
 1. `sudo tcpdump -ni <lan-if> udp port 10001` on the host: probes go out from two
@@ -352,17 +359,15 @@ To inspect an intermediate build state, stop at a stage:
 
 ## Not done yet
 
-- **Adoption** works for a UP-AirQuality sensor; whether it survives recreating
-  the container, sensor history and alerts are untested. Cameras are untested here
+- **Sensors:** history works; alerts are untested. Cameras are untested here
   (upstream adopted a UVC G5 PTZ on native arm64).
-- **Firewall:** all tests ran with an empty host ruleset; the rule in section 7 is
-  untested.
 - **Full-time recording** may still be gated: the storage shim fakes a disk but no
   primary space (COMPATIBILITY.md, Storage).
 - **Restrictions on the host**:
   - PostgreSQL accepts every localhost connection without a password, and with host
     networking that is the host's localhost.
-  - Several services listen on all interfaces.
+  - Several services listen on all interfaces; without the firewall rules in
+    section 7 they are reachable from the LAN.
   - The container has internet access, including Ubiquiti's cloud.
 - **Autostart:** none; after a host reboot, run `./start.sh`.
 - **Log rotation** under `~/unvr/data` is unverified. Check `du -sh ~/unvr/data` now and then.
