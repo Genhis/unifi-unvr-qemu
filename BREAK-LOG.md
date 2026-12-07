@@ -209,7 +209,7 @@ look like.
 
 ## Device adoption
 
-Checks and troubleshooting: README, "7. Adopting devices".
+Setup: INSTALL.md, "7. Adopting devices"; troubleshooting: TROUBLESHOOTING.md.
 
 ### 14. Protect only discovers devices on `br*` interfaces
 
@@ -240,8 +240,8 @@ as the connection. The device answers from its own address, which doesn't match,
 so the reply counts as a new inbound packet and the default-drop policy drops it.
 
 **Fix:** allow UDP from source port 10001 on the LAN to the ephemeral port range.
-Adoption was tested with an empty ruleset; the suggested rules in the README are
-untested.
+The rules in INSTALL.md, "6. Firewall", are tested with discovery, the web UI
+and sensor reconnects.
 
 ### 16. A changed package list renumbers the service users
 

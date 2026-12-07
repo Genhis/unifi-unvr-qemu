@@ -77,3 +77,22 @@ native arm64 with firmware 5.1.19 (UVC G5 PTZ), not yet here.
 | Hostname, `/etc/hosts` | Managed by Podman; UniFi's attempts to change them fail harmlessly |
 | No cron | Console stays on UTC |
 | Host networking | The LAN interface isn't `br0`; Protect's discovery is told about it at every boot. A stateful host firewall drops discovery replies (BREAK-LOG 15) |
+
+## What the image changes, and where
+
+| File (in `static_files/` unless noted) | Problem it solves |
+|---|---|
+| `src/qemu-peergroups-fix.c` | Preloaded into every process. (1) QEMU doesn't translate `getsockopt(SO_PEERGROUPS)`, and systemd (PID 1) spun at 100% CPU forever. (2) QEMU reports a 32-byte CPU cache line, and nginx then fails with `could not build map_hash`; it now reads 64, as on real ARM. |
+| `etc/systemd/system/service.d/zz-unvr-nosandbox.conf` | systemd can't set up service credentials (exit 243) or mount namespaces (exit 226) under QEMU; switches both off for all services. |
+| `usr/bin/sudo` | setuid has no effect under QEMU, so `sudo` never becomes root. `ulp-go` needs `sudo ubnt-tools id`; the shim runs that directly and logs anything else (`journalctl -t sudo-shim`). The real sudo is diverted to `sudo.real`. |
+| `sbin/ubnt-tools` | Board identity. Works without a default route; keeps the serial in `/data/serial.txt`. |
+| `etc/systemd/system/unvr-identity.service` | Creates the identity files as root at boot, before `ulp-go` needs them. |
+| `usr/local/sbin/unvr-protect-interfaces`, `etc/systemd/system/unvr-protect-interfaces.service`, `etc/systemd/system/unifi-protect.service.d/zz-unvr.conf` | Protect only looks for new devices on `br*` interfaces. At every boot this adds the host's default-route interface to Protect's list (saved from the firmware at build time) through `NODE_CONFIG`. |
+| `usr/local/sbin/unvr-remap-ids`, `etc/systemd/system/unvr-remap-ids.service` | Re-owns the files in the volumes when a rebuild renumbered the service users (BREAK-LOG 16). |
+| `sbin/nginx`, `usr/local/sbin/unvr-nginx-ports`, `etc/systemd/system/unvr-nginx-ports.{path,service}`, `etc/systemd/system/nginx.service.d/zz-unvr-ports.conf` | Move nginx from 443/80 to 8443/8080 before every start, reload and config test, including the reloads `unifi-core` runs itself. The real nginx is diverted to `nginx.real`. |
+| `usr/share/unifi-core/app/flockStorageDisk.js` (+ a `sed` on `service.js`) | Storage shim: a disk in bay 1 and a DATA space from `/srv` (see Storage above). |
+
+In the `Containerfile` itself: the PostgreSQL package's default `main` cluster is
+removed (BREAK-LOG 8); `bootup-*-invoke` and `ubnd` are masked, sshd and avahi aren't installed (and are
+masked should a firmware package pull them in);
+`firmware/MANIFEST` is copied in so new debs invalidate the build cache (BREAK-LOG 7).
