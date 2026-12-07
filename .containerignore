@@ -3,5 +3,6 @@
 # firmware/version and firmware/MANIFEST and bind-mounts the debs from it.
 cache/
 .git/
-put-deb-files-here/
-put-version-file-here/
+# runtime data, should UNVR_HOME point at ./unvr: gigabytes of recordings, and
+# files owned by the container's users that the build can't read
+unvr/

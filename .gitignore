@@ -5,14 +5,9 @@ firmware/
 *.deb
 *.bin
 
-# local build noise
-put-deb-files-here/
-put-version-file-here/
-
-# local runtime state, should you point UNVR_HOME at the checkout. start.sh
-# defaults to ~/unvr. Recordings, the postgres cluster and Protect state must
-# never end up in git.
-storage/
+# local runtime state, should you point UNVR_HOME at ./unvr in the checkout.
+# start.sh defaults to ~/unvr. Recordings, the postgres cluster and Protect
+# state must never end up in git.
 unvr/
 
 # extract-firmware.sh scratch (firmware .bin and its extraction tree)

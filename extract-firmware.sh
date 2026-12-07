@@ -4,7 +4,7 @@
 # container (`podman run --rm`).
 #
 # Nothing is installed on the host and nothing runs as the host's root:
-# scripts/fwextract.sh needs apt, binwalk and real file ownership for
+# src/fwextract.sh needs apt, binwalk and real file ownership for
 # dpkg-repack, and gets them as "root" in your user namespace. The download
 # and the multi-GB extraction tree stay in ./cache and are deleted afterwards.
 #
@@ -26,7 +26,7 @@ mkdir -p "$repo/cache" "$repo/firmware"
 # Native (amd64) container: extraction needs no emulation, dpkg-repack is told
 # --arch=arm64 explicitly.
 podman run --rm \
-    -v "$repo/scripts:/work/scripts:ro" \
+    -v "$repo/src/fwextract.sh:/work/fwextract.sh:ro" \
     -v "$repo/firmware:/out" \
     -v "$repo/cache:/cache" \
     -e FLOCK_CACHE=/cache \
@@ -34,7 +34,7 @@ podman run --rm \
     -e FLOCK_KEEP_SCRATCH="${FLOCK_KEEP_SCRATCH:-}" \
     -e FLOCK_FW_TAG="${FLOCK_FW_TAG:-}" \
     docker.io/library/debian:trixie-slim \
-    bash /work/scripts/fwextract.sh "$url"
+    bash /work/fwextract.sh "$url"
 
 rmdir "$repo/cache" 2>/dev/null || true
 

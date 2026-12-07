@@ -74,7 +74,7 @@ and the firewall rules discovery needs.
 |---|---|
 | `Containerfile` | The image |
 | `extract-firmware.sh` | Downloads the firmware and repacks it into `firmware/`, inside a throwaway container |
-| `scripts/fwextract.sh` | The extraction itself; runs only inside that container |
+| `src/fwextract.sh` | The extraction itself; mounted into that container and runs only there |
 | `start.sh` / `stop.sh` | Start (creating the container on first use) and cleanly stop |
 | `autostart.sh` | Install a systemd user unit that runs them at boot and shutdown |
 | `static_files/` | Files copied into the image at the same path (`lib/` and `sbin/` land under `/usr`) |

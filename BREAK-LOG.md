@@ -15,7 +15,7 @@ firmware 5.1.19) were dropped; they are in git history before `72d1032`.
 
 ---
 
-## Firmware extraction (`scripts/fwextract.sh`)
+## Firmware extraction (`src/fwextract.sh`)
 
 ### 1. Selecting packages by Maintainer silently drops dependencies
 

@@ -64,7 +64,7 @@ COPY firmware/version /usr/lib/version
 # sha256 of every deb, so copying it here makes the cache key follow the
 # actual packages: new debs -> new MANIFEST -> this layer and the install
 # below are rebuilt. It also records in the image which payload it was built
-# from. scripts/fwextract.sh writes it.
+# from. src/fwextract.sh writes it.
 COPY firmware/MANIFEST /usr/lib/unvr-emu-firmware.sha256
 
 RUN --mount=type=bind,source=firmware,target=/var/tmp/firmware,ro \
