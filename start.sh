@@ -34,11 +34,17 @@ else
         echo "(such as the main PostgreSQL database, unless it is under /data) is lost." >&2
         podman rm -f "$name" >/dev/null
     fi
+    # --cgroups=split: the container runs inside the cgroup of whatever starts
+    # it. Started by the autostart unit (autostart.sh), it then belongs to that
+    # unit, so at host shutdown systemd runs stop.sh (clean poweroff) before
+    # anything else signals the container's processes.
+    #
     # Host networking: Protect discovers PoE devices by LAN broadcast (UDP 10001)
     # and devices connect back to the host's IP. The container still runs inside
     # your user namespace, so it cannot change the host's network configuration.
     podman run -d --name "$name" \
         --privileged --systemd=always \
+        --cgroups=split \
         --network host \
         --hostname unvr --add-host unvr:127.0.1.1 \
         --tmpfs /var/opt/unifi-protect/tmp \
@@ -54,4 +60,4 @@ fi
 echo "Booting under emulation takes a while; follow it with:"
 echo "  podman exec -it $name journalctl -f"
 echo "Web UI once nginx is up: https://${lan_ip:-<this-host-IP>}:8443/"
-echo "Stop with: ./stop.sh"
+echo "Stop with: ./stop.sh (or systemctl --user stop unifi-unvr, with autostart)"

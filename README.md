@@ -5,7 +5,8 @@ Linux machine, in a rootless Podman container, under qemu-user emulation.** The
 web UI is reachable from the LAN, so you can adopt UniFi devices (e.g. PoE sensors)
 without a Cloud Key, UDM or UNVR.
 
-Rootless Podman, no privileged ports, no system service: started and stopped by hand.
+Rootless Podman, no privileged ports, no system service. Started by hand, or at boot
+through a systemd user unit (section 8).
 
 Status: extracts, builds and boots from scratch, survives `stop.sh` / `start.sh` and
 recreating the container, keeps the console account, and adopts a UP-AirQuality PoE
@@ -42,6 +43,7 @@ should also run on a native arm64 host, but neither is tested or a goal.
 | `extract-firmware.sh` | Downloads the firmware and repacks it into `firmware/`, inside a throwaway container |
 | `scripts/fwextract.sh` | The extraction itself; runs only inside that container |
 | `start.sh` / `stop.sh` | Start (creating the container on first use) and cleanly stop |
+| `autostart.sh` | Install a systemd user unit that runs them at boot and shutdown |
 | `static_files/` | Files copied into the image at the same path (`lib/` and `sbin/` land under `/usr`) |
 | `src/qemu-peergroups-fix.c` | qemu-user workaround library, compiled during the build |
 | `BREAK-LOG.md` | Every build/boot failure met so far and its cause |
@@ -271,6 +273,32 @@ Protect stores devices and its device certificate in its PostgreSQL database und
 `/data`; `/etc/unifi-protect/jsonDb` inside the container is only an export it
 rewrites from there.
 
+## 8. Start at boot (optional)
+
+```bash
+./stop.sh && podman rm unifi-unvr     # once, so the unit creates the container (data in ~/unvr stays)
+./autostart.sh enable
+sudo loginctl enable-linger $USER     # admin, once: run user units without a login
+```
+
+`autostart.sh enable` installs `~/.config/systemd/user/unifi-unvr.service`, which runs
+`start.sh` at boot and `stop.sh` at shutdown, and starts it now. From then on use
+`systemctl --user start|stop|status unifi-unvr`; `./autostart.sh disable` removes it.
+Re-run `enable` after moving the repository or changing `UNVR_HOME`.
+
+Why not a Podman restart policy or Quadlet: they stop the container with a signal,
+which the emulated systemd never receives (section 6), so PostgreSQL would be killed
+at every host shutdown. The container is created with `--cgroups=split`, so it lives
+inside the unit and `stop.sh` runs before anything else touches it. That's why the
+container is recreated by the unit once.
+
+A clean poweroff can take a few minutes under emulation, and the host only waits as
+long as its user manager may take to stop. Check, and raise it if it's below 6 minutes:
+```bash
+systemctl show "user@$(id -u).service" -p TimeoutStopUSec
+sudo systemctl edit "user@$(id -u).service"    # add: [Service] / TimeoutStopSec=6min
+```
+
 ## Backups
 
 All persistent state is in `~/unvr`. For a consistent copy, stop the container first:
@@ -293,6 +321,8 @@ real hardware is untested.
 podman build -t localhost/unifi-unvr-emu:latest .
 UNVR_RECREATE=1 ./start.sh
 ```
+With autostart (section 8), stop with `systemctl --user stop unifi-unvr`, and instead
+of the last line run `podman rm unifi-unvr && systemctl --user start unifi-unvr`.
 
 Take a backup first. The new MANIFEST makes the build reinstall the packages. A new
 firmware can break any of the workarounds: the build stops with an error if the
@@ -369,7 +399,6 @@ To inspect an intermediate build state, stop at a stage:
   - Several services listen on all interfaces; without the firewall rules in
     section 7 they are reachable from the LAN.
   - The container has internet access, including Ubiquiti's cloud.
-- **Autostart:** none; after a host reboot, run `./start.sh`.
 - **Log rotation** under `~/unvr/data` is unverified. Check `du -sh ~/unvr/data` now and then.
 
 ## History and credits
