@@ -1,22 +1,43 @@
 #!/bin/bash
+# Board identity shim (installed as /usr/sbin/ubnt-tools).
+#
+# Same output as upstream's version. Differences:
+#   * The original took the serial from the NIC returned by
+#     `ip route get 8.8.8.8`, which prints nothing on a host without a default
+#     route, so the serial came out empty. This version uses the default-route
+#     NIC, then any physical NIC, then a random value.
+#   * The serial is stored in /data/serial.txt on first use, so swapping the
+#     NIC or changing routes later does not change the console's identity.
+#     To choose your own, write 12 hex digits to /data/serial.txt.
 
 if [ "$1" == "id" ]; then
-
-    if [ ! -f /data/uuid.txt ]; then
-        cat /proc/sys/kernel/random/uuid > /data/uuid.txt
+    # Non-root callers (ulp-go via the sudo shim) cannot create these files;
+    # fail so they retry after a root caller (unifi-core) has created them.
+    if [ ! -s /data/uuid.txt ]; then
+        cat /proc/sys/kernel/random/uuid > /data/uuid.txt 2>/dev/null || exit 1
     fi
     uuid=$(cat /data/uuid.txt)
-    serial=$(cat /sys/class/net/$(ip route get 8.8.8.8 | grep -Po '(?<=(dev ))(\S+)')/address | sed 's/://g')
 
-    # echo "board.sysid=0xb719" # UVC_NVR
-    # echo "board.sysid=0xe970" # UCK_G2_PLUS
-    # echo "board.sysid=0xea13" # UDM_SE
-    # echo "board.sysid=0xea15" # UDM_PRO
+    if [ ! -s /data/serial.txt ]; then
+        dev=$(ip route show default 2>/dev/null \
+              | awk '{for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit }}')
+        if [ -z "$dev" ]; then
+            for path in /sys/class/net/*; do
+                if [ -e "$path/device" ]; then dev=${path##*/}; break; fi
+            done
+        fi
+        serial=""
+        if [ -n "$dev" ] && [ -r "/sys/class/net/$dev/address" ]; then
+            serial=$(sed 's/://g' "/sys/class/net/$dev/address")
+        fi
+        if [ -z "$serial" ] || [ "$serial" = "000000000000" ]; then
+            serial=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
+        fi
+        echo "$serial" > /data/serial.txt 2>/dev/null || exit 1
+    fi
+    serial=$(cat /data/serial.txt)
+
     echo "board.sysid=0xea16" # UNVR4
-    # echo "board.sysid=0xea1a" # UNVR4
-    # echo "board.sysid=0xea20" # UNVR_PRO
-    # echo "board.sysid=0xffff" # MAC_OS
-
     echo "board.uuid=$uuid"
     echo "board.name=UniFi Network Video Recorder"
     echo "board.shortname=UNVR"

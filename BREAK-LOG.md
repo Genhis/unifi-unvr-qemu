@@ -569,6 +569,12 @@ Debian's `openssh-server` installed.
 so `/etc/ssh/ssh_host_*_key` are baked into the image and shared by every
 deployment. That needs a first-boot `ssh-keygen -A` unit if it ever matters.
 
+**This fork:** `openssh-server` and the sed are gone again, on purpose. With
+host networking sshd fights the host's for port 22, and shared baked-in host
+keys plus `PermitRootLogin yes` is not something to put on a LAN. `ssh` is
+masked and host keys deleted in case a firmware package pulls it in. Use
+`podman exec`.
+
 ### 19. `COPY static_files/ /` cannot work under BuildKit
 
 **Cost: one build cycle; a classic-builder-vs-BuildKit difference.**
@@ -627,6 +633,9 @@ or, for a manual build, `docker build --provenance=false …`. **A plain
 again.** (Switching the daemon to the containerd image store also fixes it, and
 is the better long-term answer.)
 
+**This fork:** Docker-only; `docker-compose.yml` is gone. `podman build` writes
+a plain image and `podman run` needs no `--platform`.
+
 ### 21. The firmware layer's cache key ignores the contents of `firmware/`
 
 **Cost: a rebuild that silently keeps the old packages.**
@@ -649,6 +658,62 @@ docker build --no-cache-filter firmware -t unifi-unvr-emu:latest .
 The only other thing that invalidates it is `COPY firmware/version` changing
 (it sits directly above), i.e. a firmware bump. Treat "`firmware/` changed but
 version didn't" as a case that needs `--no-cache-filter`.
+
+**Fixed in this fork:** `fwextract.sh` writes `firmware/MANIFEST` (sha256 of
+`version` and every deb) after a complete extraction, and the Containerfile
+`COPY`s it right before the install. Any change to the debs changes a copied
+file, which invalidates the layer like any other `COPY`. No flag to remember.
+A hand-edited `firmware/` needs the MANIFEST regenerated (see README).
+
+### 22. The `bootup-*-invoke` mask was dropped by the Debian 13 rework
+
+**Cost: nothing yet, but a data-loss risk on `/srv`.**
+
+snowsnoot masked `bootup-top-invoke` and `bootup-bottom-invoke` in `fd0c292`,
+"to prevent from erasing /srv on new container creation". The Debian 13
+rework (`00e8b49`) rewrote the Dockerfile and left the mask out, while
+COMPATIBILITY.md kept describing the units as masked.
+
+**Fix:** masked again in the Containerfile's final stage.
+
+### 23. PostgreSQL's default `main` cluster makes UniFi wipe its accounts on every boot
+
+**Cost: the console owner account, repeatedly; looked like a login lockout.**
+
+The `postgresql-14` package creates `/etc/postgresql/14/main` (a real
+directory) at install time, and `static_files/etc` used to add
+`main/pg_hba.conf` to it. UniFi's `pg-cluster-setup` then runs
+`ln -snf /data/postgresql/14/main/conf /etc/postgresql/14/main`; with a real
+directory at the target, `ln` puts the link *inside* it. The cluster config
+never reaches `/data`, so on the next boot `pg-cluster-setup` sees an empty
+`conf/` and recreates the main cluster, deleting all UniFi OS accounts. The
+login then gets forwarded to Ubiquiti's cloud, which answers with "SSO Account
+locked" for whatever cloud account has that name.
+
+The old `data_directory` sed edited exactly that directory's
+`postgresql.conf`, which only hid the problem.
+
+**Fix:** drop the cluster and its directories at build time, delete
+`static_files/etc/postgresql/14/main/pg_hba.conf` (`pg-cluster-setup`
+generates the same trust rules), and fail the build if
+`/etc/postgresql/14/main` exists in the final image.
+
+### 24. qemu-user on an x86-64 host
+
+**Cost: most of the port; each presented as a firmware problem.**
+
+Running the arm64 payload under qemu-user (binfmt, `F` flag) instead of on
+arm64 hardware hit these, all fixed or worked around in the image:
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| PID 1 at 100% CPU, empty journal, `systemctl` hangs | qemu passes a 4-byte buffer for `getsockopt(SO_PEERGROUPS)` and never reports the size needed; systemd retries forever on `ERANGE` | `src/qemu-peergroups-fix.c`, preloaded everywhere, returns `ENOPROTOOPT` |
+| `nginx: could not build map_hash` | qemu reports a 32-byte L1 cache line, nginx sizes hash buckets from it | same library reports 64; explicit bucket sizes in `nginx.conf` |
+| journald, logind, udevd, tmpfiles … exit 243 / 226 | systemd can't set up credentials or mount namespaces under qemu | `service.d/zz-unvr-nosandbox.conf` |
+| `ulp-go` fails until its start limit; setup can't create the owner | setuid has no effect, `sudo ubnt-tools id` never becomes root | `/usr/bin/sudo` shim + `unvr-identity.service` |
+| `podman stop` waits, then kills everything incl. PostgreSQL | real-time signals are renumbered; `SIGRTMIN+3` never reaches systemd | `stop.sh` runs `systemctl poweroff` inside |
+| empty serial number | `ip route get 8.8.8.8` prints nothing without a default route | `ubnt-tools` falls back to any NIC, persists the serial |
+| `ss` inside the container: `Cannot open netlink socket` | qemu doesn't support the netlink interface `ss` uses | run `ss` on the host (host networking) |
 
 ---
 
@@ -682,18 +747,15 @@ durability/throughput trade.
 ### Rebuilding from scratch
 
 ```sh
-# 1. repack the firmware payload (needs firmware.bin; reuse the cached copy)
-FLOCK_KEEP_SCRATCH=1 FLOCK_CACHE=./cache \
-  ./scripts/fwextract.sh https://fw-download.ubnt.com/data/unifi-nvr/103b-UNVR-6.0.11-4a40c99d-9c96-4b76-9962-331648d35fdb.bin
+# 1. repack the firmware payload, in a throwaway container
+#    (FLOCK_KEEP_SCRATCH=1 keeps ./cache and reuses the download next time)
+./extract-firmware.sh https://fw-download.ubnt.com/data/unifi-nvr/103b-UNVR-6.0.11-4a40c99d-9c96-4b76-9962-331648d35fdb.bin
 
-# 2. build (compose turns attestations off; a bare build needs --provenance=false)
-docker compose build
-
-# 3. after regenerating firmware/, force the deb layer
-docker build --no-cache-filter firmware -t unifi-unvr-emu:latest .
+# 2. build; the new firmware/MANIFEST invalidates the deb layer by itself
+podman build -t localhost/unifi-unvr-emu:latest .
 ```
 
-`firmware/` is gitignored, and `.dockerignore` deliberately keeps it in the
+`firmware/` is gitignored, and `.containerignore` deliberately keeps it in the
 build context (the `RUN --mount` sources from there).
 
 ### Verifying a build
@@ -702,18 +764,25 @@ build context (the `RUN --mount` sources from there).
 # every archive is complete
 for d in firmware/*.deb; do ar t "$d" | grep -q '^data\.tar' || echo "BAD: $d"; done
 
-# installed set, and no broken deps
-docker run --rm unifi-unvr-emu:latest dpkg-query -W -f='${Package}\n' | wc -l
-docker run --rm unifi-unvr-emu:latest dpkg --audit
+img=localhost/unifi-unvr-emu:latest
+run() { podman run --rm --entrypoint "$1" "$img" "${@:2}"; }
 
-# the three things this repo exists to do
-docker run --rm unifi-unvr-emu:latest grep -c flockStorageDisk /usr/share/unifi-core/app/service.js
-docker run --rm unifi-unvr-emu:latest grep '^PermitRootLogin' /etc/ssh/sshd_config
-docker run --rm unifi-unvr-emu:latest ls -l /etc/systemd/system/multi-user.target.wants/fix-protect-perms.service
+# installed set, and no broken deps
+run dpkg-query -W -f='${Package}\n' | wc -l
+run dpkg --audit
+
+# which payload the image was built from (must match firmware/MANIFEST)
+run cat /usr/lib/unvr-emu-firmware.sha256 | diff - firmware/MANIFEST
+
+# storage shim, no default "main" cluster, wrappers in place
+run grep -c flockStorageDisk /usr/share/unifi-core/app/service.js
+run ls -la /etc/postgresql/14/                     # no main
+run dpkg-divert --list                             # sudo and nginx diverted
+run cat /etc/ld.so.preload                         # libunvr-qemufix.so
 
 # inspecting an intermediate state
-docker build --target firmware -t dbg:fw .   # stops after the debs are installed
-docker build --target patched  -t dbg:pt .   # stops after service.js is rewritten
+podman build --target firmware -t dbg:fw .   # stops after the debs are installed
+podman build --target patched  -t dbg:pt .   # stops after service.js is rewritten
 ```
 
 ---

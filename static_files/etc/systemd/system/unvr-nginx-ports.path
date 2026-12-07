@@ -1,0 +1,13 @@
+[Unit]
+Description=Fix nginx ports whenever unifi-core rewrites its site config
+
+[Path]
+# unifi-core writes its nginx server blocks here after nginx has started.
+PathModified=/data/unifi-core/config/http
+# unifi-core may also rewrite nginx.conf itself.
+PathModified=/etc/nginx
+MakeDirectory=yes
+Unit=unvr-nginx-ports.service
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+[Unit]
+Description=Create the emulated UNVR board identity (/data/uuid.txt, /data/serial.txt)
+# ulp-go reads the identity through the sudo shim as a non-root user and
+# cannot create these files. On a fresh /data it would fail until it hits its
+# start limit (10 per hour), and console setup then cannot create the owner.
+After=local-fs.target
+Before=ulp-go.service unifi-core.service unifi-protect.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ubnt-tools id
+StandardOutput=null
+
+[Install]
+WantedBy=multi-user.target

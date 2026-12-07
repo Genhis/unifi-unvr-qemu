@@ -1,0 +1,18 @@
+#!/bin/sh
+# /usr/sbin/nginx wrapper (the real binary is /usr/sbin/nginx.real).
+#
+# unifi-core writes its nginx config and then runs `nginx -s reload` itself.
+# Under rootless Podman on the host network nginx cannot bind 443/80, so the
+# reload would fail. Before every reload or config test, move the listeners
+# to 8443/8080 (unvr-nginx-ports is idempotent and never reloads by itself
+# when called without arguments).
+
+case " $* " in
+    *" -s reload "*|*" -s reopen "*|*" -t "*|*" -T "*)
+        if [ -z "$UNVR_NGINX_WRAPPED" ]; then
+            UNVR_NGINX_WRAPPED=1 /usr/local/sbin/unvr-nginx-ports >/dev/null 2>&1
+        fi
+        ;;
+esac
+
+exec /usr/sbin/nginx.real "$@"

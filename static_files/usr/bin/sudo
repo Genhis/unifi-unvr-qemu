@@ -1,0 +1,31 @@
+#!/bin/sh
+# /usr/bin/sudo replacement for running arm64 binaries under qemu-user.
+# The real sudo is diverted to /usr/bin/sudo.real (see the Containerfile).
+#
+# Without the binfmt "C" flag, qemu-user cannot honour setuid bits, so the real
+# sudo never becomes root for service users such as ulp-go. Commands that do not need root are run directly here; anything
+# else goes to the real sudo (which will still fail for non-root callers) and
+# is logged with the tag "sudo-shim" so it shows in the journal:
+#   journalctl -t sudo-shim
+
+if [ "$(id -u)" = 0 ]; then
+    exec /usr/bin/sudo.real "$@"
+fi
+
+orig="$*"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        ubnt-tools|*/ubnt-tools)
+            shift
+            # `ubnt-tools id` only prints the board identity from /data.
+            if [ "$1" = "id" ]; then
+                exec /usr/sbin/ubnt-tools "$@"
+            fi
+            break
+            ;;
+    esac
+    shift
+done
+
+logger -t sudo-shim "uid $(id -u) ($(id -un)): not handled, passing to real sudo: $orig" 2>/dev/null
+exec /usr/bin/sudo.real $orig

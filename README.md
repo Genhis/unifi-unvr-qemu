@@ -1,221 +1,315 @@
-# unifi-unvr-emu
+# unifi-unvr-qemu
 
-**Runs real UniFi Protect in a Docker container on non-Ubiquiti arm64 hardware —
-a Raspberry Pi, for instance — so UniFi cameras can be adopted, streamed and
-steered without a Cloud Key, UDM or UNVR.**
+**Runs real UniFi OS and UniFi Protect from UNVR firmware on an ordinary x86-64
+Linux machine, in a rootless Podman container, under qemu-user emulation.** The
+web UI is reachable from the LAN, so you can adopt UniFi devices (e.g. PoE sensors)
+without a Cloud Key, UDM or UNVR.
 
-UniFi Protect officially runs only on Ubiquiti console hardware, and Ubiquiti's
-self-hosted product excludes it. Without a console, a UniFi camera has no
-standalone mode, no ONVIF, doesn't serve RTSP, and its gimbal can't be driven —
-because pan/tilt/zoom is controller-mediated. This container is a console.
+Rootless Podman, no privileged ports, no system service: started and stopped by hand.
 
-It works: a UVC G5 PTZ adopts, streams three channels, and **PTZ works from the
-Protect UI**. Full state of play in [Status](#status--it-boots-it-runs-and-it-mostly-works)
-below.
+Status: boots, survives `stop.sh` / `start.sh`, and keeps the console account.
+Device adoption is not tested yet on this platform. Tested with UNVR firmware
+**6.0.11** (`unifi-protect 7.2.105`, `unifi-core 6.0.123`) on a Debian 13 x86-64 host.
 
 > **It ships no Ubiquiti software.** You download the firmware yourself from
-> Ubiquiti's public download service and the build extracts the packages locally.
-> `.gitignore` blocks `firmware/`, `*.deb` and `*.bin` so none of it can ever be
-> committed.
+> Ubiquiti's public download service and it is repacked locally. `.gitignore`
+> blocks `firmware/`, `*.deb` and `*.bin` so none of it can ever be committed.
 
-## Quick start
+Docker might work for building (`docker build -f Containerfile .`), and the image
+should also run on a native arm64 host, but neither is tested or a goal.
+
+## How it works, and what to expect
+
+- **Everything is emulated.** The firmware contains only arm64 packages, so every
+  process runs through QEMU (`qemu-user` via binfmt). The image build takes 20–40
+  minutes, and the first boot about 5–10 minutes. Expect a slow UI and high CPU
+  use. None of this says anything about speed on real ARM hardware.
+- **The container shares the host's network.** That lets Protect discover devices
+  on the LAN (UDP 10001 broadcast). It still runs inside your user's namespace, so
+  it can't change the host's network configuration.
+- **The UI is on `https://HOST:8443`** (and 8080 for http), because a rootless
+  container can't bind 443/80. Anything else on the host may keep using 80 and 443.
+- **No updates from the web UI.** Leave UniFi OS and Protect auto-updates off. A
+  firmware update would replace parts of the emulation. To update, extract new
+  firmware and rebuild (see "Updating the firmware").
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `Containerfile` | The image. Podman picks it up automatically |
+| `extract-firmware.sh` | Downloads the firmware and repacks it into `firmware/`, inside a throwaway container |
+| `scripts/fwextract.sh` | The extraction itself; runs only inside that container |
+| `start.sh` / `stop.sh` | Start (creating the container on first use) and cleanly stop |
+| `static_files/` | Files copied into the image at the same path (`lib/` and `sbin/` land under `/usr`) |
+| `src/qemu-peergroups-fix.c` | qemu-user workaround library, compiled during the build |
+| `BREAK-LOG.md` | Every build/boot failure met so far and its cause |
+| `COMPATIBILITY.md` | Which parts of the firmware run unmodified, patched, faked or not at all |
+
+### `firmware/` and its MANIFEST
+
+`extract-firmware.sh` leaves three kinds of file in `firmware/`:
+
+- `*.deb`: the Ubiquiti packages, repacked from the firmware's root filesystem
+- `version`: the firmware's `/usr/lib/version`
+- `MANIFEST`: a `sha256sum` of `version` and every deb, written last
+
+The `Containerfile` installs the debs through a bind mount
+(`RUN --mount=type=bind,source=firmware,...`). The contents of a bind mount are
+**not** part of the build cache key, so without help a rebuild after extracting
+different debs reports that layer as cached and silently keeps the old packages
+(BREAK-LOG 21). The `Containerfile` therefore copies `MANIFEST` into the image
+just before the install. Different debs give a different MANIFEST, which
+invalidates the cache from that point, so the packages are installed again. As a
+side effect, every image records which payload it was built from, in
+`/usr/lib/unvr-emu-firmware.sha256`.
+
+If you edit `firmware/` by hand (e.g. swap in a newer Protect deb), regenerate it:
+```bash
+(cd firmware && sha256sum version ./*.deb > MANIFEST)
+```
+
+### qemu-user and rootless workarounds in the image
+
+| File (in `static_files/` unless noted) | Problem it solves |
+|---|---|
+| `src/qemu-peergroups-fix.c` | Preloaded into every process. (1) QEMU doesn't translate `getsockopt(SO_PEERGROUPS)`, and systemd (PID 1) spun at 100% CPU forever. (2) QEMU reports a 32-byte CPU cache line, and nginx then fails with `could not build map_hash`; it now reads 64, as on real ARM. |
+| `etc/systemd/system/service.d/zz-unvr-nosandbox.conf` | systemd can't set up service credentials (exit 243) or mount namespaces (exit 226) under QEMU; switches both off for all services. |
+| `usr/bin/sudo` | setuid has no effect under QEMU, so `sudo` never becomes root. `ulp-go` (sign-in service) needs `sudo ubnt-tools id`; the shim runs that directly and logs anything else (`journalctl -t sudo-shim`). The real sudo is diverted to `sudo.real`. |
+| `sbin/ubnt-tools` | Board identity. Works without a default route; keeps the serial in `/data/serial.txt`. |
+| `etc/systemd/system/unvr-identity.service` | Creates the identity files as root at boot, before `ulp-go` needs them. |
+| `sbin/nginx`, `usr/local/sbin/unvr-nginx-ports`, `etc/systemd/system/unvr-nginx-ports.{path,service}`, `etc/systemd/system/nginx.service.d/zz-unvr-ports.conf` | Move nginx from 443/80 to 8443/8080 before every start, reload and config test, including the reloads `unifi-core` runs itself. The real nginx is diverted to `nginx.real`. |
+
+Other changes in the `Containerfile`:
+- The PostgreSQL package's default `main` cluster is removed. Otherwise UniFi's
+  `pg-cluster-setup` wiped the main database, which holds all accounts, on every boot.
+- sshd and avahi are not installed (and masked should a firmware package pull them
+  in). Use `podman exec`.
+- The hardware boot scripts (`bootup-*-invoke`) are masked; upstream found they can
+  erase `/srv` on new container creation.
+
+## 1. Host packages (admin account)
 
 ```bash
-git clone https://github.com/rjmotion/unifi-unvr-emu && cd unifi-unvr-emu
-scripts/fwextract.sh <UNVR_firmware_url>     # from ui.com/download/releases/firmware
-docker build -t unifi-unvr-emu .
-# then the docker run / compose example further down
+sudo apt install podman uidmap passt dbus-user-session qemu-user-binfmt
+grep flags /proc/sys/fs/binfmt_misc/qemu-aarch64     # must contain F
 ```
 
-Requires **arm64** (the packages are UNVR aarch64 builds) and around 5 GB free for
-the build. Read [Status](#status--it-boots-it-runs-and-it-mostly-works) and
-[`BREAK-LOG.md`](BREAK-LOG.md) first — several gotchas will cost you an evening
-otherwise, starting with the fact that **the setup wizard hides the username and
-it is `root`**.
+Everything below runs as your **normal user**, in a real login session (desktop
+terminal or SSH; not `sudo -u`). It needs no further admin rights.
 
-## What this is a fork of, and why
+Check that arm64 emulation works:
+```bash
+podman run --rm --platform linux/arm64 docker.io/library/debian:trixie-slim uname -m    # aarch64
+```
 
-A fork of [`snowsnoot/unifi-unvr-arm64`](https://github.com/snowsnoot/unifi-unvr-arm64),
-itself a fork of [`markdegrootnl/unifi-protect-arm64`](https://github.com/markdegrootnl/unifi-protect-arm64)
-(archived March 2026). **Upstream no longer builds** against current firmware or a
-current Debian host; this fork fixes that and adds storage reporting.
+## 2. Repository and firmware
 
-Every failure and its cause is recorded in [`BREAK-LOG.md`](BREAK-LOG.md) — five
-build-stopping bugs, the Docker-storage trap, the cgroup-v2 correction, and the
-storage-detection chain. That log is the point of this repo as much as the
-Dockerfile is: nobody else keeps one, and most of these fail with an error
-pointing somewhere other than the cause.
+```bash
+git clone <this repository> unifi-unvr-qemu && cd unifi-unvr-qemu
+./extract-firmware.sh https://fw-download.ubnt.com/data/unifi-nvr/103b-UNVR-6.0.11-4a40c99d-9c96-4b76-9962-331648d35fdb.bin
+```
 
-**Licensing:** see [`NOTICE`](NOTICE). Upstream carries no licence, so this fork
-asserts none over their work; contributions original to this fork are MIT.
+The download and extraction run inside a throwaway `podman run --rm` container;
+nothing is installed on the host. This downloads about 800 MB and needs about
+5 GB of temporary space in `./cache` (deleted afterwards). It should list
+`unifi-protect_7.2.105…` and `unifi-core_6.0.123…`. Firmware downloads are listed
+at <https://ui.com/download/software/unvr>.
 
-## Related
+## 3. Build
 
-| Repo | What it is |
+```bash
+podman build -t localhost/unifi-unvr-emu:latest .
+```
+
+The image is stored in `~/.local/share/containers`; keep about 10 GB free there.
+
+Quick check of the image before the first boot. There must be no `main` entry:
+```bash
+podman run --rm --entrypoint ls localhost/unifi-unvr-emu:latest -la /etc/postgresql/14/
+```
+
+## 4. Start
+
+```bash
+./start.sh
+```
+
+- **First run:** creates the container. Data goes to `~/unvr/` (`data/`, `srv/`,
+  `persistent/`, plus a fixed `machine-id`). `UNVR_HOME=/some/path` changes that.
+- **Later runs:** start the same container again, so nothing inside it is lost.
+- **After a rebuild:** recreate the container on purpose with
+  `UNVR_RECREATE=1 ./start.sh`. Your data in `~/unvr` stays.
+
+Follow the boot with `podman exec -it unifi-unvr journalctl -f` (Ctrl-C leaves;
+the container keeps running).
+
+**Ready means:**
+```bash
+podman exec unifi-unvr systemctl is-active unvr-identity ulp-go unifi-core unifi-protect nginx   # all "active"
+ss -tln | grep -E ':(8443|9080) '                                                               # both listed
+curl -s -m 10 -o /dev/null -w '%{http_code} %{time_total}s\n' http://127.0.0.1:9080/api/v2/info  # 200, well under 1 s
+podman exec unifi-unvr systemctl show -p NRestarts unifi-core                                   # stays the same over a few minutes
+```
+
+Don't run `ss` inside the container; QEMU doesn't support the kernel interface it
+uses (`Cannot open netlink socket`).
+
+Ports the container takes on the host (they must be free):
+
+| Ports | Used by |
 |---|---|
-| [`unifi-guides`](https://github.com/rjmotion/unifi-guides) | The camera↔controller protocol, reverse-engineered. Much of it measured using this container |
-| [`unifi-library`](https://github.com/rjmotion/unifi-library) | Fetches every related project for offline reading |
+| 8443, 8080 | Web UI (nginx) |
+| 5432, 5433 | PostgreSQL (localhost only) |
+| 1112, 7005, 7080, 7086, 7440–7451, 7550, 7552, 7600, 7700–7707, 7888 | Protect and its media services |
+| 6080, 6443, 6666, 9080, 9081, 9443, 9680, 11002, 11010, 11011, 11051, 11081, 11082, 13080 | UniFi OS services |
+| UDP 10001 | Device discovery |
 
----
+If the host has an inbound firewall, allow 8443 and the device ports from the LAN.
 
-## Status — it boots, it runs, and it mostly works
+## 5. Console setup
 
-Verified 2026-07-25 on a **Raspberry Pi Compute Module 4** (aarch64, 8 GB),
-Debian 13 host, Docker 29.6.2, **cgroup v2**, storage on a USB SSD.
-Built from **UNVR firmware v5.1.19** → `unifi-protect 7.1.77` +
-`unifi-core 5.1.117` + `uos 5.1.4` + `node24 24.8.0` + `postgresql-14`.
+1. Open `https://<host-ip>:8443/` from another machine and accept the self-signed certificate.
+2. Wait until the readiness checks above pass. If the wizard runs while `ulp-go` is
+   still slow to answer, the owner account may not get created.
+3. Offline setup works. It doesn't ask for a username; the owner is stored under the
+   name in `setupData.username` (`admin` in testing with 6.0.11; older firmware used
+   `root`, see BREAK-LOG 11):
+   ```bash
+   podman exec unifi-unvr grep -A3 '^setupData' /data/unifi-core/config/settings.yaml
+   ```
+4. At the end, setup tries to update the firmware. Under emulation that is blocked
+   ("Storage state unknown"), and setup still completes.
+5. Before logging out, check that the account exists. This must print `1`:
+   ```bash
+   podman exec unifi-unvr psql -U postgres -p 5432 -d ulp-go -Atc 'select count(*) from "user"'
+   ```
+6. In the console settings, switch off automatic updates for UniFi OS and Protect.
 
-**Working:**
+**About login errors.** If the local account doesn't exist, the login is passed on
+to Ubiquiti's cloud. "SSO Account locked" or "too many login attempts" then refers
+to some cloud account with that name, not yours. Check the count above instead of
+retrying.
 
-| | |
+## 6. Stop
+
+```bash
+./stop.sh
+```
+
+This asks systemd inside the container to power off, and waits up to 5 minutes
+(`UNVR_STOP_TIMEOUT` changes that). Only if that doesn't work does it force the
+container to stop. Don't use plain `podman stop`: QEMU renumbers the real-time
+signal Podman sends, systemd never sees it, and after the timeout everything is
+killed, PostgreSQL included.
+
+Powering off from the web UI is refused ("Storage state unknown"), because the
+storage is faked. Use `stop.sh`.
+
+To check that the last shutdown was clean, after the next start:
+```bash
+podman exec unifi-unvr sh -c 'grep -hE "database system was|automatic recovery" /var/log/postgresql/*.log'
+podman exec unifi-unvr sh -c 'journalctl -b --no-pager | grep -c "creating cluster"'    # 0 = no database recreated
+```
+Both databases should say `database system was shut down at …`.
+
+## Backups
+
+All persistent state is in `~/unvr`. For a consistent copy, stop the container first:
+```bash
+./stop.sh && podman unshare tar czf ~/unvr-backup-$(date +%F).tgz -C ~ unvr && ./start.sh
+```
+
+`podman unshare` is needed because the files belong to the container's users.
+Restore with `podman unshare tar xzf … -C ~` while the container is stopped.
+
+Also export a backup from Protect's own settings now and then. That's the file you
+would try to restore on real hardware. A restore from this emulated console onto
+real hardware is untested.
+
+## Updating the firmware
+
+```bash
+./stop.sh
+./extract-firmware.sh <new firmware URL>
+podman build -t localhost/unifi-unvr-emu:latest .
+UNVR_RECREATE=1 ./start.sh
+```
+
+Take a backup first. The new MANIFEST makes the build reinstall the packages. A new
+firmware can break any of the workarounds: the build stops with an error if the
+storage patch no longer applies, and other problems only show at boot.
+
+## Starting over
+
+```bash
+./stop.sh
+podman unshare rm -rf ~/unvr          # wipes the console: database, settings, history
+UNVR_RECREATE=1 ./start.sh
+```
+
+Remove everything: `podman rm -f unifi-unvr && podman rmi localhost/unifi-unvr-emu:latest`,
+then `podman unshare rm -rf ~/unvr`.
+
+## Known harmless errors
+
+These appear in `/data/unifi-core/logs/errors.log` and don't affect the UI:
+
+| Error | Cause |
 |---|---|
-| Build | ✅ clean, after the five fixes in `BREAK-LOG.md` |
-| Boot | ✅ systemd as PID 1. **No cgroup v1 needed** — omit upstream's `-v /sys/fs/cgroup:...:ro`; on a v2 host that bind mount *is* what causes `Failed to allocate manager object` |
-| Web UI | ✅ serves on :443, setup wizard completes |
-| Camera adoption | ✅ **UVC G5 PTZ adopts and reaches CONNECTED** |
-| Streaming | ✅ three channels push to :7550, snapshots return |
-| **PTZ** | ✅ **works well from the Protect UI** — pan/tilt/zoom all responsive |
-| Smart detection | ✅ `ai-feature-console` runs |
+| `open '/run/systemd/resolve/resolv.conf'` | No systemd-resolved in the container |
+| `Failed to change the timezone … cron.service not found` | No cron in the image. As a result, the console stays on UTC. |
+| `Failed to set hostname … /proc/sys/kernel/hostname: Permission denied` | Podman manages the hostname and `/etc/hosts` |
+| `Storage state unknown (ustorage disconnected …)` | Faked storage. Blocks web power-off and firmware updates. |
+| `ULP does not appear to be running` / `ECONNREFUSED 127.0.0.1:11052` shortly after boot | Services starting in a different order; goes away once everything is up |
+| `nginx: [warn] could not build optimal proxy_headers_hash` | Warning only; nginx works around it |
 
-**Partly working:**
+## Troubleshooting
 
-- **Storage shows as unconfigured.** Upstream deletes `ustd*.deb` and substitutes
-  a fake `ustorage` shell script; since UniFi OS 4.1.11 storage moved to gRPC
-  `ustate`, which needs the real daemon. Reinstalling `ustd` restores the chain
-  (`usdbd` → `/run/ustd.sock` → `ustate`) and stops Protect's permanent gRPC
-  code-14 retry loop — but `ustate` then reports four **empty bays**, because
-  slot mapping comes from enclosure hardware a container doesn't have. Recording
-  gating therefore still sees no primary space. Full detail, including the
-  `ustate dump states` output, in [`BREAK-LOG.md`](BREAK-LOG.md) §5a. **If you
-  just want working storage, use
-  [dciancu's fix](https://github.com/dciancu/unifi-protect-unvr-docker-arm64)** —
-  it mocks unifi-core's gRPC storage client and is proven. Ours restores the real
-  daemon instead, which is more faithful but does not yet yield a primary space.
-
-**Gotchas that cost real time:**
-
-- **The setup wizard hides the username — it is `root`.** With "samba compatible"
-  off you get a password-only *"Set Console password"* screen. There is no default
-  account to fall back on, and a wrong username returns **403**, which reads like a
-  lockout rather than a bad username.
-- **Don't pass `STORAGE_DISK`.** Nothing in the image reads it, upstream's own
-  compose file omits it, and on a single-disk host it points at the disk holding
-  everything.
-- The documented "100 GB or Protect won't start" is really **~52 GB** — that is
-  the `UFP_RECORDING_DISABLED` threshold in `unifi-protect.service`. 100 GB is
-  where *full-time* recording begins.
-
-**Note: This image does not support migration from UNVR 2.x.**
-
-## Docker run example
-
-```
-docker run -d --name unifi-unvr  \
-    --privileged \
-    --tmpfs /run \
-    --tmpfs /run/lock \
-    --tmpfs /tmp \
-    --tmpfs /var/opt/unifi-protect/tmp \
-    -v /sys/fs/cgroup:/sys/fs/cgroup:ro \
-    -v /storage/srv:/srv \
-    -v /storage/data:/data \
-    -v /storage/persistent:/persistent \
-    --network host \
-    snowsnoot/unifi-unvr:latest
+Useful views:
+```bash
+podman exec unifi-unvr systemctl list-units --failed
+podman exec unifi-unvr journalctl -b -u unifi-core -u unifi-protect -u ulp-go -u nginx --no-pager | tail -n 100
+podman exec unifi-unvr sh -c 'grep -E "^20" /data/unifi-core/logs/errors.log | grep -vE "resolv.conf|timezone|hostname" | tail -n 30'
+podman exec unifi-unvr tail -n 30 /data/ulp-go/log/warning.log
+podman exec unifi-unvr nginx -t
 ```
 
-## Docker compose example
+If systemd itself hangs (PID 1 at 100% CPU, `systemctl` doesn't answer), find the
+system call it loops on. Run `podman inspect -f '{{.State.Pid}}' unifi-unvr` as
+your user, then as admin `sudo timeout 10 strace -f -c -p <PID>`. QEMU can also
+trace a single program: run it with `QEMU_STRACE=1` set.
 
-```
-version: '3'
-services:
-  unifi-protect:
-    container_name: unifi-unvr
-    privileged: true
-    tmpfs:
-      - '/run'
-      - '/run/lock'
-      - '/tmp'
-      - '/var/opt/unifi-protect/tmp'
-    volumes:
-      - '/sys/fs/cgroup:/sys/fs/cgroup:ro'
-      - '/storage/srv:/srv'
-      - '/storage/data:/data'
-      - '/storage/persistent:/persistent'
-    network_mode: 'host'
-    restart: unless-stopped
-    image: 'snowsnoot/unifi-unvr:latest'
-```
+To inspect an intermediate build state, stop at a stage:
+`podman build --target firmware -t unvr-debug .` (stages: `os`, `repos`,
+`firmware`, `patched`, `final`).
 
-## Systemd unit file example
+## Not done yet
 
-This systemd unit file assumes the above `docker-compose.yml` is placed in `/root/docker/compose`. Install it in `/etc/systemd/system/unifi-unvr.service` and then run `systemctl daemon-reload` and `systemctl enable unifi-unvr`
+- **Adoption** of PoE devices (sensors), and sensor history, are untested here.
+  Upstream adopted a UVC G5 PTZ with streaming and PTZ on native arm64.
+- **Full-time recording** may still be gated: the storage shim fakes a disk but no
+  primary space (COMPATIBILITY.md, Storage).
+- **Restrictions on the host**:
+  - PostgreSQL accepts every localhost connection without a password, and with host
+    networking that is the host's localhost.
+  - Several services listen on all interfaces.
+  - The container has internet access, including Ubiquiti's cloud.
+- **Autostart:** none; after a host reboot, run `./start.sh`.
+- **Log rotation** under `~/unvr/data` is unverified. Check `du -sh ~/unvr/data` now and then.
 
-```
-[Unit]
-Description=Unifi UNVR
-Requires=docker.service
-After=docker.service
-RequiresMountsFor=/storage
+## History and credits
 
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-WorkingDirectory=/root/docker/compose
-ExecStart=/usr/bin/docker compose -f docker-compose.yml up -d --remove-orphans
-ExecStop=/usr/bin/docker compose -f docker-compose.yml down
-TimeoutStartSec=0
+A fork of [`volopasse/unifi-unvr-emu`](https://github.com/volopasse/unifi-unvr-emu)
+(the Debian 13 / firmware 6.0.11 rework), which forked
+[`rjmotion/unifi-unvr-emu`](https://github.com/rjmotion/unifi-unvr-emu)
+(native arm64 / Docker, e.g. Raspberry Pi), itself a fork of
+[`snowsnoot/unifi-unvr-arm64`](https://github.com/snowsnoot/unifi-unvr-arm64) and
+[`markdegrootnl/unifi-protect-arm64`](https://github.com/markdegrootnl/unifi-protect-arm64).
+This fork retargets it to x86-64 hosts and rootless Podman. The storage approach is
+credited to [dciancu](https://github.com/dciancu/unifi-protect-unvr-docker-arm64).
 
-[Install]
-WantedBy=multi-user.target
-```
+**Licensing:** see [`NOTICE`](NOTICE).
 
-## Issues with remote access
-
-There is a known issue that remote access to your UNVR (via the Ubnt cloud) will not work with the console unless the primary network interface is named `enp0s2`. To achieve this on a Raspberry Pi 4, create the `/etc/systemd/network/99-enp0s2.link` file with the below content, replacing `xx:xx:xx:xx:xx:xx` with your actual MAC address, run `sudo update-initramfs -u` and then reboot.
-
-```
-[Match]
-MACAddress=xx:xx:xx:xx:xx:xx
-
-[Link]
-Name=enp0s2
-
-[Network]
-DHCP=yes
-```
-
-## Issues running Systemd inside Docker
-
-If you're getting the following error (or any systemd error):
-```
-Failed to create /init.scope control group: Read-only file system
-Failed to allocate manager object: Read-only file system
-[!!!!!!] Failed to allocate manager object.
-Exiting PID 1...
-```
-Boot the system with kernel parameter `systemd.unified_cgroup_hierarchy=0`
-
-See: https://github.com/moby/moby/issues/42275
-
-## Build Instructions
-
-The image can be built from the GitHub repo https://github.com/snowsnoot/unifi-unvr-arm64
-
-```
-git clone https://github.com/snowsnoot/unifi-unvr-arm64
-cd unifi-unvr-arm64
-scripts/fwextract.sh {unvr_firmware_download_url}
-docker build -t {tag_name} .
-```
-Note: The UNVR firmware bundled on UBNT's website contains an outdated Protect deb file. You can fetch the newer deb file by checking the JSON output of the command below and looking in it for the Protect deb file. Then you can replace the .deb file in the `firmware` directory with the updated one before running `docker build`.
-
-```
-curl https://fw-update.ubnt.com/api/firmware-latest | jq
-curl -o firmware/unifi_protect_<version>.deb {updated_protect_deb_url}
-rm firmware/unifi_protect_<old_unifi_protect_version>.deb
-```
-
-Disclaimer: This creators of this repo and associated container images are not affiliated with Ubiquiti Networks in any way and no license or warranty is provided or implied. This repo only uses data and files that can be freely found on the internet. Use at your own risk.
-
-Credits: This repo and container image is a fork of https://github.com/markdegrootnl/unifi-protect-arm64
+Disclaimer: the creators of this repo are not affiliated with Ubiquiti Networks in
+any way and no license or warranty is provided or implied. Use at your own risk.

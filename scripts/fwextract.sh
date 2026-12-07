@@ -13,9 +13,32 @@ set -e
 #     repacked debs + version file  -> emu/firmware/  (project, build inputs)
 #
 #   Other fixes: `set -e` + unmatched globs in the cleanup `rm` aborted the
-#   script after a 0.74 GB download; dpkg-repack now runs under sudo so file
+#   script after a 0.74 GB download; dpkg-repack runs as root so file
 #   ownership inside the repacked debs is preserved.
+#
+# Run this through ../extract-firmware.sh, never directly on the host. It
+# installs packages with apt, runs binwalk's extractors as root and unpacks
+# an untrusted multi-GB firmware image; the wrapper does all of that inside a
+# throwaway rootless Podman container, where "root" is only your own user.
+# The guard below refuses to run anywhere else.
+#
+# Output, in $FLOCK_FW_OUT (default ../firmware):
+#   *.deb      the repacked Ubiquiti packages
+#   version    the firmware's /usr/lib/version
+#   MANIFEST   sha256 of version and every deb. The Containerfile copies it in
+#              before installing the debs, so that new debs invalidate the
+#              build cache (bind-mounted files are not part of the cache key).
 # ---------------------------------------------------------------------------
+
+if [[ ! -e /run/.containerenv && ! -e /.dockerenv ]]; then
+  echo "ERROR: $0 must run inside a throwaway container." >&2
+  echo "       Use ./extract-firmware.sh <firmware_url> from the repository root." >&2
+  exit 1
+fi
+if [[ $(id -u) -ne 0 ]]; then
+  echo "ERROR: $0 must run as root inside its container." >&2
+  exit 1
+fi
 
 FLOCK_CACHE="${FLOCK_CACHE:-/mnt/flock/cache}"
 # FLOCK_FW_TAG lets a second firmware be extracted without colliding with the
@@ -41,15 +64,18 @@ echo "==> scratch : ${scratch_dir}"
 echo "==> output  : ${firmware_dir}"
 echo
 
-sudo apt-get update
-sudo apt-get -y install curl binwalk dpkg-repack dpkg
+# binutils provides `ar`, used below to validate every deb; binwalk needs
+# unsquashfs (squashfs-tools) for the rootfs.
+apt-get update -qq
+apt-get -y -qq install --no-install-recommends \
+  curl ca-certificates binwalk dpkg-repack dpkg binutils squashfs-tools >/dev/null
 
 mkdir -p "${scratch_dir}"
 cd "${scratch_dir}"
 
 # Clear only a previous extraction tree -- never the download. A failed run
 # should not cost another 754 MB pull.
-sudo rm -rf "_${firmware_filename}.extracted"
+rm -rf "_${firmware_filename}.extracted"
 
 echo
 if [[ -s "${firmware_filename}" ]]; then
@@ -64,8 +90,8 @@ fi
 echo
 echo "==> binwalk extraction (this is the multi-GB transient peak)"
 # binwalk >= 2.3 refuses to run its third-party extractors as root unless told
-# explicitly. Upstream's bare `sudo binwalk -e` aborts on any current binwalk.
-sudo binwalk --run-as=root -e "${firmware_filename}"
+# explicitly. Upstream's bare `binwalk -e` aborts on any current binwalk.
+binwalk --run-as=root -e "${firmware_filename}"
 
 extracted="_${firmware_filename}.extracted/squashfs-root"
 if [[ ! -d "${extracted}" ]]; then
@@ -136,7 +162,7 @@ echo "==> repacking"
 #     that "the package may be broken" and exits 0 anyway, so the package is
 #     silently skipped -- or worse, a control-only stub (debian-binary +
 #     control.tar.*, no data.tar) is left behind and only fails later, inside
-#     the docker build, ~15 minutes in.
+#     the image build, ~15 minutes in.
 #   * files that are merely listed in *.list and absent from disk are dropped
 #     with a warning and no error at all.
 #
@@ -165,10 +191,10 @@ while read -r pkg; do
     printf '    %s: %d stale conffile record(s) absent from the rootfs:\n' \
       "$pkg" "${#stale[@]}"
     printf '        %s\n' "${stale[@]}"
-    sudo cp -p "$status" "${status}.flock-orig"
+    cp -p "$status" "${status}.flock-orig"
     # exact string match on the path, not a regex -- these contain @ . and -
     printf '%s\n' "${stale[@]}" \
-      | sudo awk -v target="$pkg" '
+      | awk -v target="$pkg" '
           NR == FNR            { skip[$0] = 1; next }
           /^Package: /         { pkg = $2; inconf = 0 }
           /^Conffiles:/        { inconf = 1 }
@@ -176,17 +202,17 @@ while read -r pkg; do
           inconf && pkg == target && ($1 in skip) { next }
           { print }
         ' - "$status" \
-      | sudo tee "${status}.flock-new" >/dev/null
-    sudo mv -f "${status}.flock-new" "$status"
+      | tee "${status}.flock-new" >/dev/null
+    mv -f "${status}.flock-new" "$status"
   fi
 
-  if ! sudo dpkg-repack --root="${extracted}/" --arch=arm64 "${pkg}"; then
+  if ! dpkg-repack --root="${extracted}/" --arch=arm64 "${pkg}"; then
     echo "ERROR: dpkg-repack failed for ${pkg}" >&2
     failed+=("$pkg")
   fi
 
   if [[ -f "${status}.flock-orig" ]]; then
-    sudo mv -f "${status}.flock-orig" "$status"
+    mv -f "${status}.flock-orig" "$status"
   fi
 
   deb=$(ls -1 -- "${pkg}"_*_arm64.deb 2>/dev/null | head -n1 || true)
@@ -207,8 +233,7 @@ if (( ${#failed[@]} )); then
   exit 1
 fi
 
-sudo cp -p "${extracted}/usr/lib/version" ./version
-sudo chown "$(id -u):$(id -g)" ./version ./*.deb
+cp -p "${extracted}/usr/lib/version" ./version
 
 # Packages the container does not need. Tolerate absent globs: with `set -e`,
 # upstream's bare `rm` aborted the whole run when a pattern matched nothing.
@@ -235,8 +260,10 @@ done
 echo
 echo "==> moving build inputs into the project"
 mkdir -p "${firmware_dir}"
-rm -f "${firmware_dir}"/*.deb "${firmware_dir}/version"
+rm -f "${firmware_dir}"/*.deb "${firmware_dir}/version" "${firmware_dir}/MANIFEST"
 mv ./*.deb ./version "${firmware_dir}/"
+# Written last: a MANIFEST only exists next to a complete set of debs.
+(cd "${firmware_dir}" && sha256sum version ./*.deb > MANIFEST)
 
 echo
 if [[ -n "${FLOCK_KEEP_SCRATCH:-}" ]]; then
@@ -249,7 +276,7 @@ if [[ -n "${FLOCK_KEEP_SCRATCH:-}" ]]; then
 else
   echo "==> discarding scratch"
   cd /
-  sudo rm -rf "${scratch_dir}"
+  rm -rf "${scratch_dir}"
 fi
 
 echo

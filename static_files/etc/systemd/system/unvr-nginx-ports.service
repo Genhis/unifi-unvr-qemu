@@ -1,0 +1,8 @@
+[Unit]
+Description=Move nginx listeners to unprivileged ports and reload
+
+[Service]
+Type=oneshot
+# Let unifi-core finish writing all of its files before rewriting them.
+ExecStartPre=/bin/sleep 3
+ExecStart=/usr/local/sbin/unvr-nginx-ports --reload-if-changed

@@ -9,10 +9,11 @@ firmware/
 put-deb-files-here/
 put-version-file-here/
 
-# local runtime state: docker-compose bind-mounts ./storage/{srv,data,persistent}
-# here for testing. Recordings, the postgres cluster and Protect state must
+# local runtime state, should you point UNVR_HOME at the checkout. start.sh
+# defaults to ~/unvr. Recordings, the postgres cluster and Protect state must
 # never end up in git.
 storage/
+unvr/
 
-#dev cache
+# extract-firmware.sh scratch (firmware .bin and its extraction tree)
 cache/

@@ -20,7 +20,7 @@ Everything not inherited from upstream is offered under the MIT Licence
   * NOTICE                       (this file)
   * .gitignore                   (entirely new)
   * the modifications to scripts/fwextract.sh
-  * the modifications to Dockerfile
+  * the modifications to Dockerfile (renamed Containerfile in a later fork)
   * the "Status" and fork-notice sections of README.md
 
 Run `git diff <fork-point>..HEAD` for the authoritative, current list. Where a

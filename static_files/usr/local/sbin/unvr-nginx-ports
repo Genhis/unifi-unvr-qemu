@@ -1,0 +1,68 @@
+#!/bin/sh
+# Make UniFi OS's nginx work in this container:
+#
+#  1. Hash table sizes. nginx sizes map/server_names hash buckets from the CPU
+#     cache line, which qemu-user reports as 32 bytes. UniFi's config does not
+#     fit ("could not build map_hash"), so `nginx -t` fails. Set explicit sizes.
+#  2. Ports. The container shares the host's network and is rootless, so it
+#     cannot bind 443/80. Listeners move to 8443/8080; https redirects get the
+#     port added.
+#
+# Only files that still need a change are rewritten, so running it again
+# changes nothing (the .path watcher relies on this to avoid a loop).
+#
+#   unvr-nginx-ports                     apply changes only
+#   unvr-nginx-ports --reload            apply, then reload nginx if running
+#   unvr-nginx-ports --reload-if-changed apply, reload only if something changed
+
+# Tell the nginx wrapper not to call this script again from our own nginx calls.
+export UNVR_NGINX_WRAPPED=1
+
+HTTPS_PORT=${UNVR_HTTPS_PORT:-8443}
+HTTP_PORT=${UNVR_HTTP_PORT:-8080}
+changed=0
+
+# --- 1. hash bucket sizes, inserted into the http {} block if not set -------
+conf=/etc/nginx/nginx.conf
+for directive in "map_hash_bucket_size 128" "server_names_hash_bucket_size 128"; do
+    name=${directive%% *}
+    if [ -f "$conf" ] && ! grep -qE "^[[:space:]]*$name[[:space:]]" "$conf"; then
+        sed -i -E "0,/^[[:space:]]*http[[:space:]]*\{/s//&\n    $directive;/" "$conf"
+        changed=1
+    fi
+done
+
+# --- 2. ports ---------------------------------------------------------------
+P443='listen[[:space:]]+([^;[:space:]]*:)?443([^0-9]|$)'
+P80='listen[[:space:]]+([^;[:space:]]*:)?80([^0-9]|$)'
+PREDIR='https://\$host(\$request_uri|/)'
+
+# Every file nginx loads, according to nginx; fall back to the usual places
+# when the config cannot be parsed yet.
+files=$(nginx -T 2>/dev/null | sed -n 's/^# configuration file \(.*\):$/\1/p' | sort -u)
+if [ -z "$files" ]; then
+    files=$(find /etc/nginx /data/unifi-core /usr/share/unifi-core -name '*.conf' -type f 2>/dev/null)
+fi
+
+for f in $files; do
+    [ -f "$f" ] || continue
+    grep -qE "$P443|$P80|$PREDIR" "$f" || continue
+    sed -i -E \
+        -e 's/(listen[[:space:]]+([^;[:space:]]*:)?)443([^0-9]|$)/\1'"$HTTPS_PORT"'\3/g' \
+        -e 's/(listen[[:space:]]+([^;[:space:]]*:)?)80([^0-9]|$)/\1'"$HTTP_PORT"'\3/g' \
+        -e 's#https://\$host\$request_uri#https://$host:'"$HTTPS_PORT"'$request_uri#g' \
+        -e 's#https://\$host/#https://$host:'"$HTTPS_PORT"'/#g' \
+        "$f"
+    changed=1
+done
+
+# --- reload -------------------------------------------------------------------
+# Never start or restart nginx from here: its ExecStartPre deletes the config
+# files unifi-core generated.
+reload=0
+[ "$1" = "--reload" ] && reload=1
+[ "$1" = "--reload-if-changed" ] && [ "$changed" = 1 ] && reload=1
+if [ "$reload" = 1 ] && systemctl -q is-active nginx.service; then
+    nginx -t && nginx -s reload
+fi
+exit 0

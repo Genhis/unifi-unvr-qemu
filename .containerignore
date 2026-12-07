@@ -1,0 +1,7 @@
+# Keep the build context small and deterministic.
+# firmware/ is intentionally NOT ignored: the Containerfile copies
+# firmware/version and firmware/MANIFEST and bind-mounts the debs from it.
+cache/
+.git/
+put-deb-files-here/
+put-version-file-here/
